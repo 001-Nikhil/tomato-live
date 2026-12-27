@@ -1,70 +1,55 @@
-import Fastify from "fastify";
+﻿
+import { buildApp } from "./app.js";
 import { env } from "./common/env.js";
-import {
-  checkDatabaseConnection,
-  closeDatabaseConnection,
-} from "./common/database.js";
-import {
-  checkRedisConnection,
-  closeRedisConnection,
-} from "./common/redis.js";
+import { closeDatabaseConnection } from "./common/database.js";
+import { closeRedisConnection } from "./common/redis.js";
+import { closeDispatchQueue } from "./dispatch/queue.js";
+import { startDispatchOutboxPublisher } from "./dispatch/outbox.js";
+import { startRiderPresenceMonitor } from "./riders/presence.js";
 
-const app = Fastify({
-  logger: true,
-});
+const app = await buildApp();
 
-app.get("/health", async () => {
-  return {
-    status: "ok",
-    service: "tomato-live",
-    timestamp: new Date().toISOString(),
-  };
-});
-
-app.get("/ready", async (_request, reply) => {
-  const [postgresResult, redisResult] = await Promise.allSettled([
-    checkDatabaseConnection(),
-    checkRedisConnection(),
-  ]);
-
-  const dependencies = {
-    postgres:
-      postgresResult.status === "fulfilled" ? "connected" : "unavailable",
-    redis:
-      redisResult.status === "fulfilled" ? "connected" : "unavailable",
-  };
-
-  const ready =
-    postgresResult.status === "fulfilled" &&
-    redisResult.status === "fulfilled";
-
-  if (!ready) {
-    app.log.error(
-      { dependencies },
-      "Dependency readiness check failed",
-    );
-  }
-
-  return reply.code(ready ? 200 : 503).send({
-    ready,
-    dependencies,
-  });
-});
+let stopRiderPresenceMonitor: (() => Promise<void>) | undefined;
+let stopDispatchOutboxPublisher: (() => Promise<void>) | undefined;
+let shuttingDown = false;
 
 app.addHook("onClose", async () => {
-  await Promise.all([
+  await stopRiderPresenceMonitor?.();
+
+  await stopDispatchOutboxPublisher?.();
+
+  const results = await Promise.allSettled([
+    closeDispatchQueue(),
     closeDatabaseConnection(),
     closeRedisConnection(),
   ]);
+
+  const failures = results.filter(
+    (result) => result.status === "rejected",
+  );
+
+  if (failures.length > 0) {
+    app.log.error(
+      { failures },
+      "One or more application resources failed to close",
+    );
+
+    throw new Error("Application resource cleanup failed");
+  }
+
+  app.log.info("Application resources closed");
 });
 
 const shutdown = async (signal: string): Promise<void> => {
+  if (shuttingDown) return;
+
+  shuttingDown = true;
   app.log.info(`Received ${signal}. Shutting down...`);
 
   try {
     await app.close();
   } catch (error) {
-    app.log.error(error, "Graceful shutdown failed");
+    app.log.error(error, "Application shutdown failed");
     process.exitCode = 1;
   }
 };
@@ -78,14 +63,19 @@ const start = async (): Promise<void> => {
       port: env.PORT,
       host: "0.0.0.0",
     });
+
+    stopRiderPresenceMonitor =
+      startRiderPresenceMonitor(app.log);
+
+    stopDispatchOutboxPublisher =
+      startDispatchOutboxPublisher(app.log);
+
+    app.log.info(`Tomato Live API listening on port ${env.PORT}`);
   } catch (error) {
-    app.log.error(error);
+    app.log.error(error, "Server startup failed");
     process.exitCode = 1;
-    await Promise.all([
-      closeDatabaseConnection(),
-      closeRedisConnection(),
-    ]);
+    await shutdown("STARTUP_FAILURE");
   }
 };
 
-void start();
+await start();

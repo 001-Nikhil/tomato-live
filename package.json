@@ -11,7 +11,11 @@
     "typecheck": "tsc --noEmit",
     "migrate:create": "node-pg-migrate create --migration-file-language sql",
     "migrate:up": "node-pg-migrate up --envPath .env",
-    "migrate:down": "node-pg-migrate down --envPath .env"
+    "migrate:down": "node-pg-migrate down --envPath .env",
+    "worker": "tsx src/dispatch/worker.ts",
+    "test": "tsx --test tests/integration.test.ts",
+    "test:dispatch": "tsx --test tests/dispatch-concurrency.test.ts",
+    "simulate:load": "node scripts/simulate-load.mjs"
   },
   "engines": {
     "node": ">=22"

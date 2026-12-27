@@ -6,3 +6,9 @@ dist/
 coverage/
 *.log
 .DS_Store
+# Local backups and one-time maintenance scripts
+backups/
+*.bak
+apply-delay-refresh.ps1
+scripts/cleanup-dispatch-retries.ts
+*.lifecycle-backup
