@@ -4,7 +4,7 @@ A real-time food delivery backend built with Node.js, TypeScript, Fastify, Postg
 
 Tomato Live demonstrates transactional order management, idempotent APIs, asynchronous rider dispatch, concurrency-safe capacity reservations, live order tracking, payment webhook verification and AI-assisted customer support.
 
-**Live API:** [Swagger UI](https://tomato-live-production-8f831e9d.up.railway.app/docs) · [Health Check](https://tomato-live-production-8f831e9d.up.railway.app/health) · [Readiness Check](https://tomato-live-production-8f831e9d.up.railway.app/ready)
+**Live API:** [Swagger UI](https://tomato-live-production-8f831e9d.up.railway.app/docs) Â· [Health Check](https://tomato-live-production-8f831e9d.up.railway.app/health) Â· [Readiness Check](https://tomato-live-production-8f831e9d.up.railway.app/ready)
 
 ## Table of Contents
 
@@ -120,8 +120,8 @@ Review the values in `.env`.
 
 Set strong, unique values for:
 
-- `JWT_SECRET` — at least 32 characters.
-- `WEBHOOK_SECRET` — at least 16 characters.
+- `JWT_SECRET` â€” at least 32 characters.
+- `WEBHOOK_SECRET` â€” at least 16 characters.
 
 The example values are for local development only. Never commit actual secrets or production environment files.
 
@@ -145,13 +145,13 @@ npm run migrate:up
 
 The API and worker are separate processes. Both must be running for asynchronous dispatch.
 
-**Terminal 1 — API:**
+**Terminal 1 â€” API:**
 
 ```bash
 npm run dev
 ```
 
-**Terminal 2 — Worker:**
+**Terminal 2 â€” Worker:**
 
 ```bash
 npm run worker
@@ -211,6 +211,39 @@ Authenticated endpoints use bearer JWT authentication with role-based access con
 | POST | `/api/eval/actors` | Provision evaluation actors; requires `EVAL_ENABLED=true` |
 
 For complete request schemas, response formats and authentication requirements, refer to the live [Swagger documentation](https://tomato-live-production-8f831e9d.up.railway.app/docs).
+
+### Evaluation Actor Provisioning
+
+`POST /api/eval/actors` creates test identities for automated evaluation. The endpoint is available only when `EVAL_ENABLED=true`; otherwise, it returns HTTP `404`.
+
+Example request:
+
+```json
+{
+  "riders": 10,
+  "restaurants": 5,
+  "customers": 10,
+  "near": {
+    "lat": 12.9716,
+    "lng": 77.5946
+  },
+  "rider_capacity": 3
+}
+```
+
+The coordinates above are an example location and can be replaced with the evaluation area.
+
+Each requested actor is created with a role-specific access token. The response contains separate `customers`, `restaurants` and `riders` arrays. Each actor includes its profile ID, user ID and JWT; rider entries also include capacity.
+
+- Actor counts must each be between 0 and 100.
+- At least one actor must be requested.
+- Rider capacity must be between 1 and 20.
+- Generated JWTs expire after 24 hours.
+- Actor creation is transactional: a failed request rolls back the actor records.
+- Created evaluation records persist and are not automatically deleted.
+
+Use the returned token as a Bearer token for requests requiring that actor's role. Do not publish or commit generated tokens.
+
 
 ## Order Lifecycle
 
@@ -306,15 +339,25 @@ Redis Pub/Sub notifications are best-effort. Clients should retrieve the order a
 
 ## AI-Assisted Support
 
-`POST /api/support/ask` answers order-related questions using tools that retrieve:
+`POST /api/support/ask` answers authenticated customer questions using order data retrieved by the backend.
 
-- Order information
-- Rider ETA
-- Order event history
+The optional AI integration uses an OpenAI-compatible Chat Completions API. Configure:
 
-Responses are grounded in retrieved order data.
+- `AI_API_KEY`: optional provider API key.
+- `AI_MODEL`: model identifier; defaults to `gpt-4o-mini`.
+- `AI_BASE_URL`: provider API base URL; defaults to `https://api.openai.com/v1`.
 
-When no AI API key is available, a deterministic fallback provides basic support responses.
+When configured, the assistant can call these backend tools:
+
+- `get_order`: retrieves the authenticated customer's order details.
+- `get_rider_eta`: provides the calculated rider ETA.
+- `get_order_events`: retrieves the order's recorded tracking events.
+
+The provider request has a 15-second timeout. If the API key is absent, the provider request fails, or no usable AI answer is returned, the service uses its deterministic fallback. A provider outage does not make the support endpoint unavailable.
+
+The response identifies its answer source as `ai` or `fallback`.
+
+**Verification note:** The application code implements the optional provider integration and fallback. A successful live external AI-provider request has not been independently verified as part of this deployment check. The deterministic fallback is available without an AI API key.
 
 ### Delay Classification
 
@@ -326,7 +369,6 @@ Order delays can be classified using the following reasons:
 - `payment_pending`
 - `rider_idle_offline`
 - `other`
-
 ## Testing
 
 The project includes automated tests for application behavior, API functionality and dispatch concurrency.
@@ -379,7 +421,7 @@ node scripts/simulate-load.mjs --riders=10 --orders=30 --timeout=180
 node scripts/simulate-load.mjs --riders=100 --orders=300 --timeout=240
 ```
 
-**Remote target — requires explicit opt-in:**
+**Remote target â€” requires explicit opt-in:**
 
 ```bash
 node scripts/simulate-load.mjs --url=https://your-api.example.com --riders=10 --orders=30 --allow-remote=true
