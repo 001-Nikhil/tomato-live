@@ -1,89 +1,102 @@
 # Tomato Live
 
-A real-time food delivery backend built with Node.js, TypeScript,
-Fastify, PostgreSQL, Redis and BullMQ.
+A real-time food delivery backend built with Node.js, TypeScript, Fastify, PostgreSQL, Redis and BullMQ.
 
-Tomato Live demonstrates transactional order management, idempotent
-APIs, asynchronous rider dispatch, concurrency-safe capacity
-reservations, live order tracking, payment webhook verification and
-AI-assisted customer support.
+Tomato Live demonstrates transactional order management, idempotent APIs, asynchronous rider dispatch, concurrency-safe capacity reservations, live order tracking, payment webhook verification and AI-assisted customer support.
+
+**Live API:** [Swagger UI](https://tomato-live-production-8f831e9d.up.railway.app/docs) · [Health Check](https://tomato-live-production-8f831e9d.up.railway.app/health) · [Readiness Check](https://tomato-live-production-8f831e9d.up.railway.app/ready)
 
 ## Table of Contents
 
--   [Features](#features)
--   [Architecture](#architecture)
--   [Technology Stack](#technology-stack)
--   [Getting Started](#getting-started)
--   [API Reference](#api-reference)
--   [Order Lifecycle](#order-lifecycle)
--   [Rider Dispatch](#rider-dispatch)
--   [Payment Webhook](#payment-webhook)
--   [Live Order Tracking](#live-order-tracking)
--   [AI-Assisted Support](#ai-assisted-support)
--   [Testing](#testing)
--   [Load Simulation](#load-simulation)
--   [Deployment Checklist](#deployment-checklist)
--   [License](#license)
+- [Features](#features)
+- [Architecture](#architecture)
+- [Technology Stack](#technology-stack)
+- [Getting Started](#getting-started)
+- [API Reference](#api-reference)
+- [Order Lifecycle](#order-lifecycle)
+- [Rider Dispatch](#rider-dispatch)
+- [Payment Webhook](#payment-webhook)
+- [Live Order Tracking](#live-order-tracking)
+- [AI-Assisted Support](#ai-assisted-support)
+- [Testing](#testing)
+- [Load Simulation](#load-simulation)
+- [Live Deployment](#live-deployment)
+- [Operational Checklist](#operational-checklist)
+- [License](#license)
 
 ## Features
 
--   Idempotent order creation
--   Role-based access control with JWT authentication
--   Transactional dispatch outbox with duplicate dispatch protection
--   Rider capacity reservations with offer expiry and release
--   Atomic offer acceptance
--   Live order tracking over Server-Sent Events (SSE)
--   HMAC-verified payment webhooks with replay protection
--   AI-assisted customer support with a deterministic fallback
+- Idempotent order creation
+- JWT authentication and role-based access control
+- Transactional dispatch outbox with duplicate dispatch protection
+- Rider capacity reservations with offer expiry and release
+- Atomic offer acceptance
+- Live order tracking over Server-Sent Events (SSE)
+- HMAC-verified payment webhooks with replay protection
+- AI-assisted customer support with a deterministic fallback
+- Redis GEO-based nearby rider discovery
+- Asynchronous background processing through BullMQ
 
 ## Architecture
 
-``` mermaid
+```mermaid
 flowchart TD
     Client[Customer / Restaurant / Rider] --> API[Fastify API]
+
     API --> PG[(PostgreSQL)]
     API --> Redis[(Redis)]
-    API --> Outbox[Dispatch Outbox]
-    Outbox --> Publisher[Outbox Publisher]
+
+    subgraph Persistence
+        PG --> Orders[Orders and Dispatch Outbox]
+    end
+
+    Orders --> Publisher[Outbox Publisher]
     Publisher --> Queue[BullMQ]
     Queue --> Worker[Dispatch Worker]
+
     Worker --> PG
     Worker --> Redis
     Worker --> Offers[Rider Offers]
+
     API --> SSE[Order Tracking SSE]
     SSE --> Redis
-    API --> Support[AI Support]
+
+    API --> Support[AI-Assisted Support]
     Support --> PG
     Support --> Redis
 ```
 
-PostgreSQL is the source of truth for orders, offers and rider capacity.
-Redis GEO stores recent rider locations.
+PostgreSQL is the source of truth for orders, dispatch offers, rider capacity and transactional state.
+
+Redis GEO stores recent rider locations and supports nearby rider discovery. Redis Pub/Sub enables real-time tracking notifications, while BullMQ handles asynchronous dispatch jobs.
+
+The transactional outbox ensures that dispatch events are persisted alongside the corresponding database transaction before being published to the background queue.
 
 ## Technology Stack
 
-  Area                    Technology
-  ----------------------- ---------------------
-  Runtime and language    Node.js, TypeScript
-  Web framework           Fastify
-  Database                PostgreSQL
-  Cache and geolocation   Redis
-  Job queue               BullMQ
-  Validation              Zod
-  API documentation       Fastify Swagger
-  Local infrastructure    Docker Compose
+| Area | Technology |
+|---|---|
+| Runtime and language | Node.js, TypeScript |
+| Web framework | Fastify |
+| Database | PostgreSQL |
+| Cache and geolocation | Redis |
+| Job queue | BullMQ |
+| Validation | Zod |
+| API documentation | Fastify Swagger |
+| Local infrastructure | Docker Compose |
+| Deployment | Railway |
 
 ## Getting Started
 
 ### Prerequisites
 
--   Node.js 22 or later
--   npm
--   Docker with Docker Compose
+- Node.js 22 or later
+- npm
+- Docker with Docker Compose
 
 ### 1. Install dependencies
 
-``` bash
+```bash
 npm install
 ```
 
@@ -91,145 +104,146 @@ npm install
 
 Copy `.env.example` to `.env`.
 
-For PowerShell:
+**PowerShell:**
 
-``` powershell
+```powershell
 Copy-Item .env.example .env
 ```
 
-For macOS/Linux:
+**macOS/Linux:**
 
-``` bash
+```bash
 cp .env.example .env
 ```
 
-Review the values in `.env`. Set strong, unique values for `JWT_SECRET`
-(at least 32 characters) and `WEBHOOK_SECRET` (at least 16 characters).
-The example values are for local development only.
+Review the values in `.env`.
 
-`AI_API_KEY` is optional. Without it, the support endpoint uses its
-deterministic fallback.
+Set strong, unique values for:
 
-`EVAL_ENABLED=true` enables the evaluation actor endpoint for local
-testing and load simulation. Keep it disabled in production unless an
-evaluation environment explicitly requires it.
+- `JWT_SECRET` — at least 32 characters.
+- `WEBHOOK_SECRET` — at least 16 characters.
+
+The example values are for local development only. Never commit actual secrets or production environment files.
+
+`AI_API_KEY` is optional. Without it, the support endpoint uses its deterministic fallback.
+
+`EVAL_ENABLED=true` enables the evaluation actor provisioning endpoint. Enable it for local testing or an evaluation environment when required. In production, keep it disabled unless explicitly needed. Restart the API after changing this setting.
 
 ### 3. Start infrastructure
 
-``` bash
+```bash
 docker compose up -d
 ```
 
 ### 4. Run database migrations
 
-``` bash
+```bash
 npm run migrate:up
 ```
 
-### 5. Start the API and the dispatch worker
+### 5. Start the API and dispatch worker
 
-The API and worker are separate processes. Both must be running for
-asynchronous dispatch.
+The API and worker are separate processes. Both must be running for asynchronous dispatch.
 
-Terminal 1:
+**Terminal 1 — API:**
 
-``` bash
+```bash
 npm run dev
 ```
 
-Terminal 2:
+**Terminal 2 — Worker:**
 
-``` bash
+```bash
 npm run worker
 ```
 
-The API runs at `http://localhost:3001`, with Swagger UI at
-`http://localhost:3001/docs`.
+The API runs at:
+
+`http://localhost:3001`
+
+Swagger UI:
+
+`http://localhost:3001/docs`
 
 ## API Reference
 
-Authenticated endpoints use bearer JWT authentication with role-based
-access control.
+Authenticated endpoints use bearer JWT authentication with role-based access control.
 
 ### System
 
-  Method   Endpoint    Purpose
-  -------- ----------- -----------------------
-  GET      `/health`   Service health
-  GET      `/ready`    Dependency readiness
-  GET      `/docs`     Swagger documentation
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/health` | Service health |
+| GET | `/ready` | Dependency readiness |
+| GET | `/docs` | Swagger documentation |
 
 ### Authentication
 
-  Method   Endpoint               Purpose
-  -------- ---------------------- ----------------------
-  POST     `/api/auth/register`   Register a user
-  POST     `/api/auth/login`      Authenticate a user
-  GET      `/api/auth/me`         Get the current user
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/api/auth/register` | Register a user |
+| POST | `/api/auth/login` | Authenticate a user |
+| GET | `/api/auth/me` | Get the current user |
 
 ### Orders
 
-  Method   Endpoint                   Purpose
-  -------- -------------------------- ------------------------------
-  POST     `/api/orders`              Create an order
-  GET      `/api/orders/:id`          Retrieve an authorized order
-  POST     `/api/orders/:id/status`   Update order status
-  GET      `/api/orders/:id/track`    Track an order live
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/api/orders` | Create an order |
+| GET | `/api/orders/:id` | Retrieve an authorized order |
+| POST | `/api/orders/:id/status` | Update order status |
+| GET | `/api/orders/:id/track` | Track an order live |
 
 ### Riders
 
-  Method   Endpoint                                   Purpose
-  -------- ------------------------------------------ -----------------------
-  POST     `/api/riders/:id/location`                 Update rider location
-  GET      `/api/riders/:id/offers`                   List rider offers
-  POST     `/api/riders/:id/offers/:offerId/accept`   Accept an offer
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/api/riders/:id/location` | Update rider location |
+| GET | `/api/riders/:id/offers` | List rider offers |
+| POST | `/api/riders/:id/offers/:offerId/accept` | Accept an offer |
 
 ### Payments, Support and Evaluation
 
-  -------------------------------------------------------------------------
-  Method                  Endpoint                  Purpose
-  ----------------------- ------------------------- -----------------------
-  POST                    `/api/payments/webhook`   Receive payment events
+| Method | Endpoint | Purpose |
+|---|---|---|
+| POST | `/api/payments/webhook` | Receive payment events |
+| POST | `/api/support/ask` | Ask AI-assisted support |
+| POST | `/api/eval/actors` | Provision evaluation actors; requires `EVAL_ENABLED=true` |
 
-  POST                    `/api/support/ask`        Ask AI-assisted support
-
-  POST                    `/api/eval/actors`        Provision evaluation
-                                                    actors; requires
-                                                    `EVAL_ENABLED=true`
-  -------------------------------------------------------------------------
+For complete request schemas, response formats and authentication requirements, refer to the live [Swagger documentation](https://tomato-live-production-8f831e9d.up.railway.app/docs).
 
 ## Order Lifecycle
 
-``` text
+```text
 PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED
 ```
 
-Orders may be cancelled where the lifecycle permits. A restaurant can
-accept an order only after successful payment.
+Orders may be cancelled where the lifecycle permits.
+
+A restaurant can accept an order only after successful payment.
 
 ## Rider Dispatch
 
-1.  A restaurant marks an order `READY`.
-2.  The API records a dispatch outbox entry in the same transaction.
-3.  The outbox publisher sends the job to BullMQ.
-4.  The dispatch worker searches for nearby eligible riders, based on
-    location, availability and remaining capacity.
-5.  The dispatch engine reserves rider capacity and creates a
-    time-limited offer.
-6.  The rider accepts the offer through an atomic transaction.
-7.  Reserved capacity becomes active capacity.
-8.  Delivery releases the active capacity.
+1. A restaurant marks an order as `READY`.
+2. The API records a dispatch outbox entry in the same database transaction.
+3. The outbox publisher sends the dispatch job to BullMQ.
+4. The dispatch worker searches for nearby eligible riders based on location, availability and remaining capacity.
+5. The dispatch engine reserves rider capacity and creates a time-limited offer.
+6. The rider accepts the offer through an atomic transaction.
+7. Reserved capacity becomes active capacity.
+8. Delivery releases the active capacity.
 
-### Concurrency handling
+### Concurrency Handling
 
-Offer acceptance uses database transactions and row-level locking to
-prevent multiple riders from accepting the same order. The system also
-handles:
+Offer acceptance uses database transactions and row-level locking to prevent multiple riders from accepting the same order.
 
--   Expired offers and release of their reservations
--   Duplicate dispatch jobs
--   Competing orders for limited rider capacity
--   Capacity transfer from reserved to active delivery
+The system also handles:
+
+- Expired offers and reservation release
+- Duplicate dispatch jobs
+- Competing orders for limited rider capacity
+- Capacity transfer from reserved to active delivery
+- Retrying eligible riders after expired or cancelled offers
 
 ## Payment Webhook
 
@@ -237,110 +251,207 @@ handles:
 
 Required headers:
 
-``` http
+```http
 x-webhook-id: unique-event-id
 x-webhook-signature: sha256=<HMAC-SHA256>
 ```
 
-The signature is calculated over the exact raw request body using
-`WEBHOOK_SECRET`.
+The signature is calculated over the exact raw request body using `WEBHOOK_SECRET`.
 
-Replaying an event with the same ID and payload is idempotent. Reusing
-an event ID with a different payload is rejected.
+Webhook replay protection ensures that:
+
+- Replaying an event with the same ID and payload is idempotent.
+- Reusing an event ID with a different payload is rejected.
 
 ## Live Order Tracking
 
-`GET /api/orders/:id/track` provides an authenticated SSE stream with
-these events:
+`GET /api/orders/:id/track` provides an authenticated Server-Sent Events (SSE) stream.
 
--   `snapshot`
--   `status`
--   `rider_location`
--   `eta`
+Supported events:
 
-ETA is calculated from rider location, destination coordinates,
-estimated travel speed and, before pickup, a preparation buffer.
+- `snapshot`
+- `status`
+- `rider_location`
+- `eta`
 
-Redis Pub/Sub notifications are best-effort, so clients should retrieve
-the order again after reconnecting.
+ETA is calculated from rider location, destination coordinates, estimated travel speed and, before pickup, a preparation buffer.
+
+Redis Pub/Sub notifications are best-effort. Clients should retrieve the order again after reconnecting to obtain the latest state.
 
 ## AI-Assisted Support
 
-`POST /api/support/ask` answers order questions using tools that
-retrieve:
+`POST /api/support/ask` answers order-related questions using tools that retrieve:
 
--   Order information
--   Rider ETA
--   Order event history
+- Order information
+- Rider ETA
+- Order event history
 
-Responses are grounded in the retrieved order data. When no AI API key
-is available, a deterministic fallback provides basic support responses.
+Responses are grounded in retrieved order data.
 
-Delays are classified as one of:
+When no AI API key is available, a deterministic fallback provides basic support responses.
 
--   `rider_far`
--   `restaurant_slow`
--   `no_rider_available`
--   `payment_pending`
--   `rider_idle_offline`
--   `other`
+### Delay Classification
+
+Order delays can be classified using the following reasons:
+
+- `rider_far`
+- `restaurant_slow`
+- `no_rider_available`
+- `payment_pending`
+- `rider_idle_offline`
+- `other`
 
 ## Testing
 
-  Command                   Purpose
-  ------------------------- ----------------------------
-  `npm run typecheck`       TypeScript type checking
-  `npm run build`           Build the project
-  `npm test`                Integration tests
-  `npm run test:dispatch`   Dispatch concurrency tests
+The project includes automated tests for application behavior, API functionality and dispatch concurrency.
+
+| Command | Purpose |
+|---|---|
+| `npm run typecheck` | TypeScript type checking |
+| `npm run build` | Build the project |
+| `npm test` | Integration tests |
+| `npm run test:dispatch` | Dispatch concurrency tests |
 
 Integration tests use a separate test database and Redis configuration.
 
-> **Warning:** Never point test environment variables at a database
-> containing important development or production data.
+> **Warning:** Never point test environment variables at a database containing important development or production data.
 
 ## Load Simulation
 
-`scripts/simulate-load.mjs` exercises the full HTTP workflow: actor
-creation, order creation, signed payment events, restaurant status
-updates, rider offers, offer acceptance and delivery.
+`scripts/simulate-load.mjs` exercises the HTTP workflow, including:
 
-The API and worker must be running, `WEBHOOK_SECRET` must be set in
-`.env`, and `EVAL_ENABLED=true` must be set in the API environment.
-Restart the API after changing this setting so the process loads the
-updated environment.
+- Evaluation actor creation
+- Order creation
+- Signed payment events
+- Restaurant status updates
+- Rider offer retrieval and acceptance
+- Delivery completion
 
-> **Warning:** Evaluation actors, orders and payment events persist in
-> the database and are not deleted automatically. Use a dedicated
-> development or evaluation environment, and start with a small
-> workload.
+The API and worker must be running, `WEBHOOK_SECRET` must be configured, and `EVAL_ENABLED=true` must be set in the API environment.
 
-``` bash
-# Default local run
+Restart the API after changing the evaluation setting.
+
+> **Warning:** Evaluation actors, orders and payment events persist in the database and are not deleted automatically. Use a dedicated development or evaluation environment. Do not run large simulations against production without considering their persistent data and operational impact.
+
+### Running the Simulation
+
+**Default local run:**
+
+```bash
 npm run simulate:load
+```
 
-# Custom workload
+**Custom workload:**
+
+```bash
 node scripts/simulate-load.mjs --riders=10 --orders=30 --timeout=180
+```
 
-# Larger evaluation workload
+**Larger evaluation workload:**
+
+```bash
 node scripts/simulate-load.mjs --riders=100 --orders=300 --timeout=240
+```
 
-# Remote target (requires explicit opt-in)
+**Remote target — requires explicit opt-in:**
+
+```bash
 node scripts/simulate-load.mjs --url=https://your-api.example.com --riders=10 --orders=30 --allow-remote=true
 ```
 
-## Deployment Checklist
+### Load Test Status
 
--   [ ] Configure production PostgreSQL and Redis
--   [ ] Set strong JWT and webhook secrets
--   [ ] Run database migrations before serving traffic
--   [ ] Run the API and dispatch worker as separate services
--   [ ] Set `EVAL_ENABLED=false` unless evaluation actor creation is
-    explicitly required
--   [ ] Verify `/health`, `/ready` and `/docs`
--   [ ] Configure payment webhook signing
--   [ ] Configure database backups
--   [ ] Set up monitoring and application logs
+A local end-to-end simulation was successfully executed with 10 orders completing the delivery workflow.
+
+The production deployment was separately verified through a complete order lifecycle, from order creation to successful delivery.
+
+The full evaluation workload of 100 riders and 300 orders over two minutes has not yet been executed and verified.
+
+## Live Deployment
+
+Tomato Live is deployed on Railway.
+
+| Resource | URL |
+|---|---|
+| API Base URL | [Open API](https://tomato-live-production-8f831e9d.up.railway.app) |
+| Swagger UI | [Open Swagger](https://tomato-live-production-8f831e9d.up.railway.app/docs) |
+| Health Check | [Check Health](https://tomato-live-production-8f831e9d.up.railway.app/health) |
+| Readiness Check | [Check Readiness](https://tomato-live-production-8f831e9d.up.railway.app/ready) |
+
+### Railway Services
+
+The production deployment uses four services:
+
+| Service | Responsibility |
+|---|---|
+| `tomato-live` | Fastify HTTP API |
+| `tomato-live-worker` | Background dispatch worker |
+| PostgreSQL | Persistent application data and transactional state |
+| Redis | Rider geolocation, BullMQ queues and real-time coordination |
+
+The API and worker run as separate services using the same application repository.
+
+### Build and Start Configuration
+
+| Setting | API | Worker |
+|---|---|---|
+| Build command | `npm run build` | `npm run build` |
+| Start command | `npm run start` | `npm run worker` |
+| Pre-deploy command | `npm run migrate:up` | Not required |
+| Health check | `/health` | Not configured |
+
+Railway provides the API port through its `PORT` environment variable.
+
+### Environment Variables
+
+Configure the following variables in Railway:
+
+| Variable | Purpose |
+|---|---|
+| `NODE_ENV` | Set to `production` |
+| `DATABASE_URL` | Railway PostgreSQL connection |
+| `REDIS_URL` | Railway Redis connection |
+| `JWT_SECRET` | Strong, unique JWT signing secret |
+| `WEBHOOK_SECRET` | Strong, unique webhook verification secret |
+| `EVAL_ENABLED` | Enabled for the current evaluation deployment |
+| `AI_API_KEY` | Optional; deterministic support fallback is available without it |
+
+The API and worker must use matching database, Redis and secret configuration.
+
+Never commit production secrets or expose them in documentation, screenshots or logs.
+
+### Deployment Verification
+
+The production deployment was verified with:
+
+- API health check returning HTTP `200`.
+- Readiness check confirming PostgreSQL and Redis connectivity.
+- Swagger documentation accessible with HTTP `200`.
+- Successful production order creation.
+- Complete production order lifecycle from `PLACED` to `DELIVERED`.
+- Order detail endpoint returning correctly serialized item, restaurant, rider and delivery information.
+- API and background worker deployed as separate Railway services.
+
+## Operational Checklist
+
+### Completed Deployment and Verification
+
+- [x] Configure production PostgreSQL and Redis
+- [x] Configure JWT and webhook signing secrets
+- [x] Run database migrations
+- [x] Deploy API and dispatch worker as separate Railway services
+- [x] Verify `/health`, `/ready` and `/docs`
+- [x] Verify production order creation and delivery lifecycle
+- [x] Verify order detail response serialization
+- [x] Run automated integration and dispatch concurrency tests
+- [x] Push the final application changes to GitHub
+
+### Future Production Hardening
+
+- [ ] Configure automated database backups
+- [ ] Set up production monitoring and alerting
+- [ ] Execute and record the full 100-rider / 300-order evaluation load test
+- [ ] Disable evaluation actor provisioning when no longer required
 
 ## License
 
