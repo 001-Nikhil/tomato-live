@@ -190,9 +190,22 @@ const orderDetailSchema = {
     },
     payment_status: { type: "string" },
     total: { type: "number" },
-    items: { type: "array", items: { type: "object" } },
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "price", "qty"],
+        properties: {
+          name: { type: "string" },
+          price: { type: "number" },
+          qty: { type: "integer" },
+        },
+      },
+    },
     restaurant: {
       type: "object",
+      additionalProperties: false,
       required: ["id", "name"],
       properties: {
         id: { type: "string", format: "uuid" },
@@ -205,6 +218,7 @@ const orderDetailSchema = {
     },
     delivery: {
       type: "object",
+      additionalProperties: false,
       required: ["lat", "lng"],
       properties: {
         lat: { type: "number" },
@@ -217,14 +231,14 @@ const orderDetailSchema = {
         "rider_far",
         "restaurant_slow",
         "no_rider_available",
+        "other",
         "payment_pending",
         "rider_idle_offline",
-        "other",
         null,
       ],
     },
-    created_at: { type: "string" },
-    updated_at: { type: "string" },
+    created_at: { type: "string", format: "date-time" },
+    updated_at: { type: "string", format: "date-time" },
   },
 };
 
