@@ -90,6 +90,7 @@ export const dispatchOrder = async (orderId: string): Promise<void> => {
 
   const nearbyIds = nearby.map((rider) => rider.id);
 
+
   const eligibleResult = await pool.query<RiderCandidate>(
     `SELECT r.id
      FROM riders r
@@ -103,9 +104,11 @@ export const dispatchOrder = async (orderId: string): Promise<void> => {
          FROM dispatch_attempts da
          WHERE da.order_id = $2
            AND da.rider_id = r.id
+           AND da.status IN ('OFFERED', 'ACCEPTED')
        )`,
     [nearbyIds, orderId],
   );
+
 
   const eligibleIds = new Set(
     eligibleResult.rows.map((rider) => rider.id),
@@ -196,16 +199,34 @@ export const dispatchOrder = async (orderId: string): Promise<void> => {
         throw new Error("Offer creation returned no row");
       }
 
-      await client.query(
+
+      const attemptResult = await client.query<{ id: string }>(
         `INSERT INTO dispatch_attempts (
            order_id,
            rider_id,
            offer_id,
-           status
+           status,
+           attempted_at,
+           updated_at
          )
-         VALUES ($1, $2, $3, 'OFFERED')`,
+         VALUES ($1, $2, $3, 'OFFERED', NOW(), NOW())
+         ON CONFLICT (order_id, rider_id)
+         DO UPDATE SET
+           offer_id = EXCLUDED.offer_id,
+           status = 'OFFERED',
+           attempted_at = NOW(),
+           updated_at = NOW()
+         WHERE dispatch_attempts.status IN ('EXPIRED', 'CANCELLED')
+         RETURNING id`,
         [orderId, candidate.id, offer.id],
       );
+
+
+      if (attemptResult.rowCount !== 1) {
+        await client.query("ROLLBACK");
+        continue;
+      }
+
 
       await client.query("COMMIT");
 

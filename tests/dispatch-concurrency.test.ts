@@ -1,3 +1,4 @@
+
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -22,7 +23,8 @@ process.env.WEBHOOK_SECRET =
 const { buildApp } = await import("../src/app.js");
 const { pool } = await import("../src/common/database.js");
 const { redis, checkRedisConnection } = await import("../src/common/redis.js");
-const { dispatchOrder } = await import("../src/dispatch/engine.js");
+const { dispatchOrder, expireOffer } =
+  await import("../src/dispatch/engine.js");
 const { dispatchQueue, closeDispatchQueue } =
   await import("../src/dispatch/queue.js");
 
@@ -397,6 +399,111 @@ test(
       );
 
       assert.equal(order.rows[0]?.rider_id, null);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  },
+);
+
+test(
+  "expired offer can be retried with the same rider without duplicating attempts or reservations",
+  async () => {
+    const fixture = await createFixture(2, 1);
+    const orderId = fixture.orderIds[0]!;
+
+    try {
+      await dispatchOrder(orderId);
+
+      const firstOfferResult = await pool.query<{ id: string }>(
+        `SELECT id FROM offers
+         WHERE order_id = $1 AND status = 'PENDING'`,
+        [orderId],
+      );
+
+      assert.equal(firstOfferResult.rowCount, 1);
+
+      const firstOfferId = firstOfferResult.rows[0]!.id;
+
+      await pool.query(
+        `UPDATE offers
+         SET expires_at = NOW() - INTERVAL '1 second'
+         WHERE id = $1`,
+        [firstOfferId],
+      );
+
+      await expireOffer(firstOfferId);
+
+      const expiredState = await pool.query<{
+        status: string;
+        reserved_load: number;
+      }>(
+        `SELECT da.status, r.reserved_load
+         FROM dispatch_attempts da
+         JOIN riders r ON r.id = da.rider_id
+         WHERE da.order_id = $1 AND da.rider_id = $2`,
+        [orderId, fixture.riderId],
+      );
+
+      assert.equal(expiredState.rows[0]?.status, "EXPIRED");
+      assert.equal(expiredState.rows[0]?.reserved_load, 0);
+
+      await dispatchOrder(orderId);
+
+      const offers = await pool.query<{
+        id: string;
+        status: string;
+      }>(
+        `SELECT id, status
+         FROM offers
+         WHERE order_id = $1`,
+        [orderId],
+      );
+
+      assert.equal(offers.rowCount, 2);
+
+      const expiredOffer = offers.rows.find(
+        (offer) => offer.id === firstOfferId,
+      );
+
+      const replacementOffer = offers.rows.find(
+        (offer) => offer.status === "PENDING",
+      );
+
+      assert.equal(expiredOffer?.status, "EXPIRED");
+      assert.ok(replacementOffer);
+      assert.notEqual(expiredOffer?.id, replacementOffer.id);
+
+      const attempts = await pool.query<{
+        count: string;
+        status: string;
+        offer_id: string;
+      }>(
+        `SELECT COUNT(*)::text AS count,
+                MAX(status) AS status,
+                MAX(offer_id::text) AS offer_id
+         FROM dispatch_attempts
+         WHERE order_id = $1 AND rider_id = $2`,
+        [orderId, fixture.riderId],
+      );
+
+      assert.equal(Number(attempts.rows[0]?.count), 1);
+      assert.equal(attempts.rows[0]?.status, "OFFERED");
+      assert.equal(
+        attempts.rows[0]?.offer_id,
+        replacementOffer.id,
+      );
+
+      const capacity = await pool.query<{
+        active_load: number;
+        reserved_load: number;
+      }>(
+        `SELECT active_load, reserved_load
+         FROM riders WHERE id = $1`,
+        [fixture.riderId],
+      );
+
+      assert.equal(capacity.rows[0]?.active_load, 0);
+      assert.equal(capacity.rows[0]?.reserved_load, 1);
     } finally {
       await cleanupFixture(fixture);
     }
