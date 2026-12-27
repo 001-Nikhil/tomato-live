@@ -1,4 +1,3 @@
-
 import {
   createHash,
   createHmac,
@@ -11,20 +10,28 @@ import { z } from "zod";
 import { env } from "../common/env.js";
 import { pool } from "../common/database.js";
 
-const webhookSchema = z
-  .object({
-    type: z.enum([
-      "payment.succeeded",
-      "payment.failed",
+const webhookSchema = z.object({
+  id: z.string().min(1).max(255),
+  type: z.enum(["payment.succeeded", "payment.failed"]),
+  data: z.object({
+    order_id: z.string().uuid(),
+    amount: z.union([
+      z.number().finite().nonnegative(),
+      z.string().regex(/^\d+(?:\.\d{1,2})?$/),
     ]),
-    data: z.object({
-      order_id: z.string().uuid(),
-    }),
-  })
-  .passthrough();
+  }),
+}).passthrough();
 
+function toCents(value: string): bigint | null {
+  if (!/^\d+(?:\.\d{1,2})?$/.test(value)) {
+    return null;
+  }
 
-const paymentErrorResponseSchema = {
+  const [whole = "0", fraction = ""] = value.split(".");
+  return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
+}
+
+const errorResponseSchema = {
   type: "object",
   properties: {
     error: {
@@ -40,387 +47,349 @@ const paymentErrorResponseSchema = {
   required: ["error"],
 } as const;
 
-const paymentWebhookBodySchema = {
-  type: "object",
-  properties: {
-    type: {
-      type: "string",
-      enum: ["payment.succeeded", "payment.failed"],
-    },
-    data: {
-      type: "object",
-      properties: {
-        order_id: { type: "string", format: "uuid" },
-      },
-      required: ["order_id"],
-      additionalProperties: true,
-    },
-  },
-  required: ["type", "data"],
-  additionalProperties: true,
-} as const;
-
-const paymentWebhookHeadersSchema = {
-  type: "object",
-  properties: {
-    "x-webhook-id": {
-      type: "string",
-      minLength: 1,
-      maxLength: 255,
-      description: "Unique identifier for replay protection.",
-    },
-    "x-webhook-signature": {
-      type: "string",
-      pattern: "^sha256=[a-fA-F0-9]{64}$",
-      description: "HMAC-SHA256 signature of the exact raw request body.",
-    },
-  },
-  required: ["x-webhook-id", "x-webhook-signature"],
-} as const;
-
-const paymentWebhookSuccessSchema = {
-  oneOf: [
-    {
-      type: "object",
-      properties: {
-        received: { type: "boolean", const: true },
-        duplicate: { type: "boolean", const: true },
-      },
-      required: ["received", "duplicate"],
-    },
-    {
-      type: "object",
-      properties: {
-        received: { type: "boolean", const: true },
-        duplicate: { type: "boolean", const: false },
-        order_id: { type: "string", format: "uuid" },
-        payment_status: {
-          type: "string",
-          enum: ["PAID", "FAILED"],
-        },
-      },
-      required: [
-        "received",
-        "duplicate",
-        "order_id",
-        "payment_status",
-      ],
-    },
-  ],
-} as const;
-
-
 const paymentRoutes: FastifyPluginAsync = async (fastify) => {
-  // Preserve the exact request bytes for HMAC verification.
-  // This parser is scoped to the payment routes plugin.
   fastify.removeContentTypeParser("application/json");
 
   fastify.addContentTypeParser(
     "application/json",
     { parseAs: "buffer" },
-    (_request, body, done) => {
-      done(null, body);
-    },
+    (_request, body, done) => done(null, body),
   );
 
-  fastify.post("/webhook",
+  fastify.post(
+    "/webhook",
     {
-    attachValidation: true,
-    schema: {
-      tags: ["Payments"],
-      summary: "Process a payment webhook",
-      description: [
-        "Processes payment.succeeded and payment.failed events.",
-        "Requires x-webhook-id and x-webhook-signature headers.",
-        "The signature must be HMAC-SHA256 of the exact raw JSON request body using WEBHOOK_SECRET, formatted as sha256=<hex>.",
-        "Repeated event IDs with identical payloads are acknowledged as duplicates.",
-        "Reusing an event ID with a different payload returns 409.",
-        "Payment state changes are performed transactionally.",
-        "The raw-body parser is retained for signature verification; request validation is performed by the webhook handler.",
-      ].join("\n"),
-      headers: paymentWebhookHeadersSchema,
-      body: paymentWebhookBodySchema,
-      response: {
-        200: paymentWebhookSuccessSchema,
-        400: paymentErrorResponseSchema,
-        401: paymentErrorResponseSchema,
-        404: paymentErrorResponseSchema,
-        409: paymentErrorResponseSchema,
+      attachValidation: true,
+      schema: {
+        tags: ["Payments"],
+        summary: "Process a signed payment webhook",
+        description: [
+          "Requires X-Signature: t=<unix_seconds>,v1=<hex>.",
+          "HMAC-SHA256 is calculated over <t>.<raw request body>.",
+          "Timestamps outside a 300-second window are rejected.",
+          "The event id is taken from the JSON body.",
+          "Duplicate event IDs are acknowledged without reprocessing.",
+          "The event amount must match the order total.",
+        ].join("\n"),
+        headers: {
+          type: "object",
+          properties: {
+            "x-signature": {
+              type: "string",
+              description: "t=<unix_seconds>,v1=<hex HMAC-SHA256>",
+            },
+          },
+          required: ["x-signature"],
+        },
+        body: {
+          type: "object",
+          properties: {
+            id: { type: "string", minLength: 1, maxLength: 255 },
+            type: {
+              type: "string",
+              enum: ["payment.succeeded", "payment.failed"],
+            },
+            data: {
+              type: "object",
+              properties: {
+                order_id: { type: "string", format: "uuid" },
+                amount: {},
+              },
+              required: ["order_id", "amount"],
+            },
+          },
+          required: ["id", "type", "data"],
+        },
+        response: {
+          200: {
+            type: "object",
+            properties: {
+              received: { type: "boolean" },
+              duplicate: { type: "boolean" },
+              order_id: { type: "string" },
+              payment_status: { type: "string" },
+            },
+            required: ["received", "duplicate"],
+          },
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          404: errorResponseSchema,
+          409: errorResponseSchema,
+        },
       },
     },
-  },
     async (request, reply) => {
-    const rawBody = request.body;
+      const rawBody = request.body;
 
-    if (!Buffer.isBuffer(rawBody)) {
-      return reply.code(400).send({
-        error: {
-          code: "INVALID_WEBHOOK_BODY",
-          message: "Expected a JSON request body",
-          details: null,
-        },
-      });
-    }
+      if (!Buffer.isBuffer(rawBody)) {
+        return reply.code(400).send({
+          error: {
+            code: "INVALID_WEBHOOK_BODY",
+            message: "Expected a JSON request body",
+            details: null,
+          },
+        });
+      }
 
-    const eventId = request.headers["x-webhook-id"];
-    const signature = request.headers["x-webhook-signature"];
+      const signature = request.headers["x-signature"];
 
-    if (
-      typeof eventId !== "string" ||
-      eventId.length === 0 ||
-      eventId.length > 255
-    ) {
-      return reply.code(400).send({
-        error: {
-          code: "INVALID_WEBHOOK_ID",
-          message: "A valid x-webhook-id header is required",
-          details: null,
-        },
-      });
-    }
+      if (typeof signature !== "string") {
+        return reply.code(401).send({
+          error: {
+            code: "INVALID_WEBHOOK_SIGNATURE",
+            message: "Webhook signature is missing",
+            details: null,
+          },
+        });
+      }
 
-    if (typeof signature !== "string") {
-      return reply.code(401).send({
-        error: {
-          code: "INVALID_WEBHOOK_SIGNATURE",
-          message: "Webhook signature is missing",
-          details: null,
-        },
-      });
-    }
+      const signatureMatch = /^t=(\d+),v1=([a-f0-9]{64})$/i.exec(signature);
 
-    const signatureMatch =
-      /^sha256=([a-f0-9]{64})$/i.exec(signature);
+      if (!signatureMatch) {
+        return reply.code(401).send({
+          error: {
+            code: "INVALID_WEBHOOK_SIGNATURE",
+            message: "Webhook signature format is invalid",
+            details: null,
+          },
+        });
+      }
 
-    if (!signatureMatch) {
-      return reply.code(401).send({
-        error: {
-          code: "INVALID_WEBHOOK_SIGNATURE",
-          message: "Webhook signature is invalid",
-          details: null,
-        },
-      });
-    }
+      const timestampText = signatureMatch[1];
+      const signatureHex = signatureMatch[2];
 
-    const expectedSignature = createHmac(
-      "sha256",
-      env.WEBHOOK_SECRET,
-    )
-      .update(rawBody)
-      .digest();
+      if (!timestampText || !signatureHex) {
+        return reply.code(401).send({
+          error: {
+            code: "INVALID_WEBHOOK_SIGNATURE",
+            message: "Webhook signature is invalid",
+            details: null,
+          },
+        });
+      }
 
-    const signatureHex = signatureMatch[1];
+      const timestamp = Number(timestampText);
+      const now = Math.floor(Date.now() / 1000);
 
-    if (!signatureHex) {
-    return reply.code(401).send({
-        error: {
-        code: "INVALID_WEBHOOK_SIGNATURE",
-        message: "Webhook signature is invalid",
-        details: null,
-        },
-    });
-    }
+      if (
+        !Number.isSafeInteger(timestamp) ||
+        Math.abs(now - timestamp) > 300
+      ) {
+        return reply.code(401).send({
+          error: {
+            code: "WEBHOOK_TIMESTAMP_EXPIRED",
+            message: "Webhook timestamp is outside the allowed 300-second window",
+            details: null,
+          },
+        });
+      }
 
-    const receivedSignature = Buffer.from(signatureHex, "hex");
+      const expectedSignature = createHmac("sha256", env.WEBHOOK_SECRET)
+        .update(`${timestampText}.`)
+        .update(rawBody)
+        .digest();
 
-    if (
-      receivedSignature.length !== expectedSignature.length ||
-      !timingSafeEqual(
-        receivedSignature,
-        expectedSignature,
-      )
-    ) {
-      return reply.code(401).send({
-        error: {
-          code: "INVALID_WEBHOOK_SIGNATURE",
-          message: "Webhook signature verification failed",
-          details: null,
-        },
-      });
-    }
+      const receivedSignature = Buffer.from(signatureHex, "hex");
 
-    let parsedBody: unknown;
+      if (
+        receivedSignature.length !== expectedSignature.length ||
+        !timingSafeEqual(receivedSignature, expectedSignature)
+      ) {
+        return reply.code(401).send({
+          error: {
+            code: "INVALID_WEBHOOK_SIGNATURE",
+            message: "Webhook signature verification failed",
+            details: null,
+          },
+        });
+      }
 
-    try {
-      parsedBody = JSON.parse(rawBody.toString("utf8"));
-    } catch {
-      return reply.code(400).send({
-        error: {
-          code: "INVALID_WEBHOOK_PAYLOAD",
-          message: "Webhook body contains invalid JSON",
-          details: null,
-        },
-      });
-    }
+      let parsedBody: unknown;
 
-    const parsedEvent = webhookSchema.safeParse(parsedBody);
+      try {
+        parsedBody = JSON.parse(rawBody.toString("utf8"));
+      } catch {
+        return reply.code(400).send({
+          error: {
+            code: "INVALID_WEBHOOK_PAYLOAD",
+            message: "Webhook body contains invalid JSON",
+            details: null,
+          },
+        });
+      }
 
-    if (!parsedEvent.success) {
-      return reply.code(400).send({
-        error: {
-          code: "INVALID_WEBHOOK_PAYLOAD",
-          message: "Webhook event payload is invalid",
-          details: null,
-        },
-      });
-    }
+      const parsedEvent = webhookSchema.safeParse(parsedBody);
 
-    const event = parsedEvent.data;
+      if (!parsedEvent.success) {
+        return reply.code(400).send({
+          error: {
+            code: "INVALID_WEBHOOK_PAYLOAD",
+            message: "Webhook event payload is invalid",
+            details: null,
+          },
+        });
+      }
 
-    const payloadHash = createHash("sha256")
-      .update(rawBody)
-      .digest("hex");
+      const event = parsedEvent.data;
+      const amountCents = toCents(String(event.data.amount));
 
-    const nextPaymentStatus =
-      event.type === "payment.succeeded"
-        ? "PAID"
-        : "FAILED";
+      if (amountCents === null) {
+        return reply.code(400).send({
+          error: {
+            code: "INVALID_WEBHOOK_AMOUNT",
+            message: "Webhook amount must be a valid non-negative amount with at most two decimal places",
+            details: null,
+          },
+        });
+      }
 
-    const client = await pool.connect();
+      const payloadHash = createHash("sha256")
+        .update(rawBody)
+        .digest("hex");
 
-    try {
-      await client.query("BEGIN");
+      const nextPaymentStatus =
+        event.type === "payment.succeeded" ? "PAID" : "FAILED";
 
-      const insertedEvent = await client.query(
-        `
-          INSERT INTO payment_webhook_events (
-            event_id,
-            payload_hash,
-            event_type,
-            order_id
-          )
-          VALUES ($1, $2, $3, $4)
-          ON CONFLICT (event_id) DO NOTHING
-          RETURNING event_id
-        `,
-        [
-          eventId,
-          payloadHash,
-          event.type,
-          event.data.order_id,
-        ],
-      );
+      const client = await pool.connect();
 
-      if (insertedEvent.rowCount === 0) {
-        const existingEvent = await client.query<{
-          payload_hash: string;
+      try {
+        await client.query("BEGIN");
+
+        const orderResult = await client.query<{
+          payment_status: string;
+          total: string;
         }>(
           `
-            SELECT payload_hash
-            FROM payment_webhook_events
-            WHERE event_id = $1
+            SELECT payment_status, total::text AS total
+            FROM orders
+            WHERE id = $1
+            FOR UPDATE
           `,
-          [eventId],
+          [event.data.order_id],
         );
 
-        await client.query("COMMIT");
+        const order = orderResult.rows[0];
 
-        if (
-          existingEvent.rows[0]?.payload_hash !== payloadHash
-        ) {
-          return reply.code(409).send({
+        if (!order) {
+          await client.query("ROLLBACK");
+
+          return reply.code(404).send({
             error: {
-              code: "WEBHOOK_ID_REUSED",
-              message:
-                "This webhook ID was previously used with a different payload",
+              code: "ORDER_NOT_FOUND",
+              message: "Payment order was not found",
               details: null,
             },
           });
         }
 
-        return reply.code(200).send({
-          received: true,
-          duplicate: true,
-        });
-      }
+        const orderCents = toCents(order.total);
 
-      const orderResult = await client.query<{
-        payment_status: string;
-      }>(
-        `
-          SELECT payment_status
-          FROM orders
-          WHERE id = $1
-          FOR UPDATE
-        `,
-        [event.data.order_id],
-      );
+        if (orderCents === null || orderCents !== amountCents) {
+          await client.query("ROLLBACK");
 
-      if (orderResult.rowCount === 0) {
-        await client.query("ROLLBACK");
+          return reply.code(409).send({
+            error: {
+              code: "PAYMENT_AMOUNT_MISMATCH",
+              message: "Webhook amount does not match the order total",
+              details: null,
+            },
+          });
+        }
 
-        return reply.code(404).send({
-          error: {
-            code: "ORDER_NOT_FOUND",
-            message: "Payment order was not found",
-            details: null,
-          },
-        });
-      }
-
-      const order = orderResult.rows[0];
-
-    if (!order) {
-    await client.query("ROLLBACK");
-
-    return reply.code(404).send({
-        error: {
-        code: "ORDER_NOT_FOUND",
-        message: "Payment order was not found",
-        details: null,
-        },
-    });
-    }
-
-    const currentStatus = order.payment_status;
-
-      if (
-        currentStatus !== "PENDING" &&
-        currentStatus !== nextPaymentStatus
-      ) {
-        await client.query("ROLLBACK");
-
-        return reply.code(409).send({
-          error: {
-            code: "PAYMENT_STATE_CONFLICT",
-            message:
-              "Payment order already has a conflicting terminal status",
-            details: null,
-          },
-        });
-      }
-
-      if (currentStatus === "PENDING") {
-        await client.query(
+        const insertedEvent = await client.query(
           `
-            UPDATE orders
-            SET
-              payment_status = $1,
-              updated_at = NOW()
-            WHERE id = $2
+            INSERT INTO payment_webhook_events (
+              event_id,
+              payload_hash,
+              event_type,
+              order_id
+            )
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (event_id) DO NOTHING
+            RETURNING event_id
           `,
           [
-            nextPaymentStatus,
+            event.id,
+            payloadHash,
+            event.type,
             event.data.order_id,
           ],
         );
+
+        if (insertedEvent.rowCount === 0) {
+          const existingEvent = await client.query<{
+            payload_hash: string;
+          }>(
+            `
+              SELECT payload_hash
+              FROM payment_webhook_events
+              WHERE event_id = $1
+            `,
+            [event.id],
+          );
+
+          await client.query("COMMIT");
+
+          if (existingEvent.rows[0]?.payload_hash !== payloadHash) {
+            return reply.code(409).send({
+              error: {
+                code: "WEBHOOK_ID_REUSED",
+                message: "This webhook ID was previously used with a different payload",
+                details: null,
+              },
+            });
+          }
+
+          return reply.code(200).send({
+            received: true,
+            duplicate: true,
+          });
+        }
+
+        const currentStatus = order.payment_status;
+
+        if (
+          currentStatus !== "PENDING" &&
+          currentStatus !== nextPaymentStatus
+        ) {
+          await client.query("ROLLBACK");
+
+          return reply.code(409).send({
+            error: {
+              code: "PAYMENT_STATE_CONFLICT",
+              message: "Payment order already has a conflicting terminal status",
+              details: null,
+            },
+          });
+        }
+
+        if (currentStatus === "PENDING") {
+          await client.query(
+            `
+              UPDATE orders
+              SET payment_status = $1, updated_at = NOW()
+              WHERE id = $2
+            `,
+            [nextPaymentStatus, event.data.order_id],
+          );
+        }
+
+        await client.query("COMMIT");
+
+        return reply.code(200).send({
+          received: true,
+          duplicate: false,
+          order_id: event.data.order_id,
+          payment_status: nextPaymentStatus,
+        });
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
       }
-
-      await client.query("COMMIT");
-
-      return reply.code(200).send({
-        received: true,
-        duplicate: false,
-        order_id: event.data.order_id,
-        payment_status: nextPaymentStatus,
-      });
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-  });
+    },
+  );
 };
 
 export default paymentRoutes;

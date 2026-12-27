@@ -1,4 +1,4 @@
-
+﻿
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
@@ -34,6 +34,7 @@ let customer: { id: string; token: string };
 let restaurant: { id: string; token: string };
 let rider: { id: string; token: string; capacity: number };
 let createdOrderId: string;
+let createdOrderTotal: number;
 
 after(async () => {
   await app.close();
@@ -142,6 +143,8 @@ test("POST /api/orders creates an order and enforces idempotency", async () => {
   assert.ok(firstOrder.total !== undefined);
 
   createdOrderId = firstOrder.id;
+  createdOrderTotal = Number(firstOrder.total);
+  assert.ok(Number.isFinite(createdOrderTotal));
 
   const duplicateResponse = await app.inject({
     method: "POST",
@@ -218,9 +221,15 @@ test("restaurant cannot accept an order while payment is pending", async () => {
 
 
 test("payment webhook rejects invalid signatures", async () => {
+  const timestamp = Math.floor(Date.now() / 1000);
+
   const body = JSON.stringify({
+    id: `invalid-${randomUUID()}`,
     type: "payment.succeeded",
-    data: { order_id: createdOrderId },
+    data: {
+      order_id: createdOrderId,
+      amount: createdOrderTotal,
+    },
   });
 
   const response = await app.inject({
@@ -228,8 +237,7 @@ test("payment webhook rejects invalid signatures", async () => {
     url: "/api/payments/webhook",
     headers: {
       "content-type": "application/json",
-      "x-webhook-id": `invalid-${randomUUID()}`,
-      "x-webhook-signature": `sha256=${"0".repeat(64)}`,
+      "x-signature": `t=${timestamp},v1=${"0".repeat(64)}`,
     },
     payload: body,
   });
@@ -241,27 +249,31 @@ test("payment webhook rejects invalid signatures", async () => {
   );
 });
 
-test("payment webhook processes payments idempotently", async () => {
+test("payment webhook validates timestamps, amounts and event idempotency", async () => {
+  const secret =
+    "tomato-live-test-webhook-secret-at-least-32-characters";
+
   const eventId = `payment-${randomUUID()}`;
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const sign = (body: string, time: number) =>
+    `t=${time},v1=${createHmac("sha256", secret)
+      .update(`${time}.`)
+      .update(Buffer.from(body))
+      .digest("hex")}`;
 
   const body = JSON.stringify({
+    id: eventId,
     type: "payment.succeeded",
-    data: { order_id: createdOrderId },
+    data: {
+      order_id: createdOrderId,
+      amount: createdOrderTotal,
+    },
   });
-
-  const signature =
-    "sha256=" +
-    createHmac(
-      "sha256",
-      "tomato-live-test-webhook-secret-at-least-32-characters",
-    )
-      .update(Buffer.from(body))
-      .digest("hex");
 
   const headers = {
     "content-type": "application/json",
-    "x-webhook-id": eventId,
-    "x-webhook-signature": signature,
+    "x-signature": sign(body, timestamp),
   };
 
   const first = await app.inject({
@@ -272,6 +284,7 @@ test("payment webhook processes payments idempotently", async () => {
   });
 
   assert.equal(first.statusCode, 200, first.body);
+  assert.equal(first.json().received, true);
   assert.equal(first.json().payment_status, "PAID");
 
   const duplicate = await app.inject({
@@ -281,37 +294,75 @@ test("payment webhook processes payments idempotently", async () => {
     payload: body,
   });
 
-  assert.equal(duplicate.statusCode, 200);
+  assert.equal(duplicate.statusCode, 200, duplicate.body);
   assert.equal(duplicate.json().duplicate, true);
 
+  // Reusing an event ID with a different payload must be rejected.
   const conflictingBody = JSON.stringify({
+    id: eventId,
     type: "payment.failed",
-    data: { order_id: createdOrderId },
+    data: {
+      order_id: createdOrderId,
+      amount: createdOrderTotal,
+    },
   });
-
-  const conflictingSignature =
-    "sha256=" +
-    createHmac(
-      "sha256",
-      "tomato-live-test-webhook-secret-at-least-32-characters",
-    )
-      .update(Buffer.from(conflictingBody))
-      .digest("hex");
 
   const conflict = await app.inject({
     method: "POST",
     url: "/api/payments/webhook",
     headers: {
-      ...headers,
-      "x-webhook-signature": conflictingSignature,
+      "content-type": "application/json",
+      "x-signature": sign(conflictingBody, timestamp),
     },
     payload: conflictingBody,
   });
 
   assert.equal(conflict.statusCode, 409);
+  assert.equal(conflict.json().error.code, "WEBHOOK_ID_REUSED");
+
+  // A correctly signed but expired timestamp must be rejected.
+  const staleTimestamp = timestamp - 301;
+
+  const stale = await app.inject({
+    method: "POST",
+    url: "/api/payments/webhook",
+    headers: {
+      "content-type": "application/json",
+      "x-signature": sign(body, staleTimestamp),
+    },
+    payload: body,
+  });
+
+  assert.equal(stale.statusCode, 401);
   assert.equal(
-    conflict.json().error.code,
-    "WEBHOOK_ID_REUSED",
+    stale.json().error.code,
+    "WEBHOOK_TIMESTAMP_EXPIRED",
+  );
+
+  // A valid signature cannot authorize an incorrect payment amount.
+  const wrongAmountBody = JSON.stringify({
+    id: `wrong-amount-${randomUUID()}`,
+    type: "payment.succeeded",
+    data: {
+      order_id: createdOrderId,
+      amount: createdOrderTotal + 1,
+    },
+  });
+
+  const wrongAmount = await app.inject({
+    method: "POST",
+    url: "/api/payments/webhook",
+    headers: {
+      "content-type": "application/json",
+      "x-signature": sign(wrongAmountBody, timestamp),
+    },
+    payload: wrongAmountBody,
+  });
+
+  assert.equal(wrongAmount.statusCode, 409);
+  assert.equal(
+    wrongAmount.json().error.code,
+    "PAYMENT_AMOUNT_MISMATCH",
   );
 
   const result = await pool.query(
@@ -321,7 +372,6 @@ test("payment webhook processes payments idempotently", async () => {
 
   assert.equal(result.rows[0].payment_status, "PAID");
 });
-
 test("GET /api/orders/:id enforces role ownership", async () => {
   assert.ok(createdOrderId, "Order was not created");
   assert.ok(customer?.token, "Customer token is missing");

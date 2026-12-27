@@ -249,19 +249,45 @@ The system also handles:
 
 `POST /api/payments/webhook` accepts payment success and failure events.
 
-Required headers:
+### Signature Verification
+
+The endpoint requires the `X-Signature` header:
 
 ```http
-x-webhook-id: unique-event-id
-x-webhook-signature: sha256=<HMAC-SHA256>
+X-Signature: t=<unix_timestamp>,v1=<hex_hmac_sha256>
 ```
 
-The signature is calculated over the exact raw request body using `WEBHOOK_SECRET`.
+The HMAC-SHA256 signature is calculated using `WEBHOOK_SECRET` over:
 
-Webhook replay protection ensures that:
+```text
+<unix_timestamp>.<exact_raw_request_body>
+```
+
+The timestamp must be within 300 seconds of the server time. Invalid signatures and expired timestamps are rejected.
+
+### Request Body
+
+```json
+{
+  "id": "unique-event-id",
+  "type": "payment.succeeded",
+  "data": {
+    "order_id": "order-uuid",
+    "amount": 300
+  }
+}
+```
+
+The event ID is used for idempotency. The payment amount must match the order total.
+
+### Replay Protection and Payment Safety
 
 - Replaying an event with the same ID and payload is idempotent.
 - Reusing an event ID with a different payload is rejected.
+- Incorrect payment amounts are rejected.
+- Expired or forged signatures are rejected.
+- Payment state changes are performed transactionally.
+- Restaurants cannot accept orders while payment is pending.
 
 ## Live Order Tracking
 
