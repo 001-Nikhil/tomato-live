@@ -120,8 +120,8 @@ Review the values in `.env`.
 
 Set strong, unique values for:
 
-- `JWT_SECRET` â€” at least 32 characters.
-- `WEBHOOK_SECRET` â€” at least 16 characters.
+- `JWT_SECRET` — at least 32 characters.
+- `WEBHOOK_SECRET` — at least 16 characters.
 
 The example values are for local development only. Never commit actual secrets or production environment files.
 
@@ -145,13 +145,13 @@ npm run migrate:up
 
 The API and worker are separate processes. Both must be running for asynchronous dispatch.
 
-**Terminal 1 â€” API:**
+**Terminal 1 — API:**
 
 ```bash
 npm run dev
 ```
 
-**Terminal 2 â€” Worker:**
+**Terminal 2 — Worker:**
 
 ```bash
 npm run worker
@@ -369,6 +369,63 @@ Order delays can be classified using the following reasons:
 - `payment_pending`
 - `rider_idle_offline`
 - `other`
+## Feature Implementation Status
+
+| Feature | Status | Notes |
+|---|---|---|
+| Authentication and role-based access | Implemented | JWT-based authentication and role checks |
+| Order creation and lifecycle | Implemented | Transactional order operations and idempotency |
+| Payment verification | Implemented | Signed webhook validation, timestamp checks and replay protection |
+| Rider dispatch | Implemented | BullMQ, Redis, outbox processing, offers and retries |
+| Rider capacity and concurrency | Implemented | Transactional reservations and atomic offer acceptance |
+| Live order tracking | Implemented | Authenticated Server-Sent Events |
+| AI-assisted support | Implemented | Order lookup, rider ETA and event-history tools |
+| Deterministic support fallback | Implemented | Available when the external AI provider is unavailable |
+| External AI provider execution | Not independently verified | Provider integration is implemented; a successful live provider request has not been verified |
+| 100-rider / 300-order benchmark | Not run | The larger benchmark remains unverified |
+
+## Test Access
+
+The project does not ship with fixed demo usernames or passwords. Evaluation accounts can be provisioned dynamically through:
+
+`POST /api/eval/actors`
+
+Set `EVAL_ENABLED=true` in the API environment before using this endpoint.
+
+Example request:
+
+```json
+{
+  "customers": 1,
+  "restaurants": 1,
+  "riders": 1
+}
+```
+
+The endpoint returns the created actors, their profile and user IDs, and JWT tokens. Rider entries also include their configured capacity. Use the returned token as a bearer token when calling authenticated endpoints:
+
+`Authorization: Bearer <token>`
+
+Evaluation tokens expire after 24 hours. Provisioned actors and related records persist in the database; use a dedicated evaluation environment. Do not publish generated tokens or credentials.
+
+## AI Usage Log
+
+### AI-assisted development
+
+ChatGPT and Claude Code were used as development assistants for implementation guidance, debugging, code review support and documentation. The developer ran the project verification commands and reviewed the resulting implementation.
+
+### AI functionality in the application
+
+The support endpoint, `POST /api/support/ask`, contains an optional OpenAI-compatible Chat Completions integration. Its available tools are:
+
+- `get_order`
+- `get_rider_eta`
+- `get_order_events`
+
+The external provider is configurable through `AI_API_KEY`, `AI_MODEL` and `AI_BASE_URL`. When the provider is unavailable or no API key is configured, the application uses deterministic fallback responses.
+
+The code integration and fallback behavior are implemented. A successful live request to the external AI provider has not been independently verified in the deployed environment.
+
 ## Testing
 
 The project includes automated tests for application behavior, API functionality and dispatch concurrency.
@@ -421,7 +478,7 @@ node scripts/simulate-load.mjs --riders=10 --orders=30 --timeout=180
 node scripts/simulate-load.mjs --riders=100 --orders=300 --timeout=240
 ```
 
-**Remote target â€” requires explicit opt-in:**
+**Remote target — requires explicit opt-in:**
 
 ```bash
 node scripts/simulate-load.mjs --url=https://your-api.example.com --riders=10 --orders=30 --allow-remote=true

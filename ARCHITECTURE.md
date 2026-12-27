@@ -1,4 +1,4 @@
-# Tomato Live â€” System Architecture
+# Tomato Live — System Architecture
 
 ## 1. Overview
 
