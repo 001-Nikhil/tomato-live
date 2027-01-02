@@ -1,3 +1,4 @@
+
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
 import { env } from "../common/env.js";
@@ -36,9 +37,27 @@ export const dispatchQueue = new Queue<DispatchJob>(
 );
 
 export const closeDispatchQueue = async (): Promise<void> => {
-  await dispatchQueue.close();
+  const failures: unknown[] = [];
 
-  if (dispatchConnection.status !== "end") {
-    await dispatchConnection.quit();
+  try {
+    await dispatchQueue.close();
+  } catch (error) {
+    failures.push(error);
+  }
+
+  try {
+    if (dispatchConnection.status !== "end") {
+      await dispatchConnection.quit();
+    }
+  } catch (error) {
+    failures.push(error);
+    dispatchConnection.disconnect();
+  }
+
+  if (failures.length > 0) {
+    throw new AggregateError(
+      failures,
+      "Failed to close dispatch queue resources",
+    );
   }
 };

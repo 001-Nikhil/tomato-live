@@ -3,6 +3,10 @@ import {
   createHmac,
   timingSafeEqual,
 } from "node:crypto";
+import {
+  createRefundRequest,
+  processRefund,
+} from "./refund-service.js";
 
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
@@ -252,18 +256,25 @@ const paymentRoutes: FastifyPluginAsync = async (fastify) => {
 
       const client = await pool.connect();
 
+      let refundId: string | null = null;
+      let transactionCommitted = false;
+
       try {
         await client.query("BEGIN");
 
         const orderResult = await client.query<{
           payment_status: string;
+          status: string;
           total: string;
         }>(
           `
-            SELECT payment_status, total::text AS total
-            FROM orders
-            WHERE id = $1
-            FOR UPDATE
+            SELECT
+                  payment_status,
+                  status,
+                  total::text AS total
+                FROM orders
+                WHERE id = $1
+                FOR UPDATE
           `,
           [event.data.order_id],
         );
@@ -329,6 +340,7 @@ const paymentRoutes: FastifyPluginAsync = async (fastify) => {
           );
 
           await client.query("COMMIT");
+          transactionCommitted = true;
 
           if (existingEvent.rows[0]?.payload_hash !== payloadHash) {
             return reply.code(409).send({
@@ -367,14 +379,48 @@ const paymentRoutes: FastifyPluginAsync = async (fastify) => {
           await client.query(
             `
               UPDATE orders
-              SET payment_status = $1, updated_at = NOW()
+              SET payment_status = $1,
+                  updated_at = NOW()
               WHERE id = $2
             `,
             [nextPaymentStatus, event.data.order_id],
           );
         }
 
+        // A payment can succeed after the customer or admin has already
+        // cancelled the order. Record the refund in this same transaction.
+        if (
+          event.type === "payment.succeeded" &&
+          order.status === "CANCELLED"
+        ) {
+          const refund = await createRefundRequest(
+            client,
+            event.data.order_id,
+            order.total,
+          );
+
+          refundId = refund.id;
+        }
+
         await client.query("COMMIT");
+        transactionCommitted = true;
+
+        // Process only after the payment transaction has committed.
+        // Refund-processing errors must not undo or misreport payment success.
+        if (refundId) {
+          try {
+            await processRefund(refundId);
+          } catch (error) {
+            request.log.error(
+              {
+                err: error,
+                refundId,
+                orderId: event.data.order_id,
+              },
+              "Refund processing failed after payment webhook",
+            );
+          }
+        }
 
         return reply.code(200).send({
           received: true,
@@ -383,7 +429,10 @@ const paymentRoutes: FastifyPluginAsync = async (fastify) => {
           payment_status: nextPaymentStatus,
         });
       } catch (error) {
-        await client.query("ROLLBACK");
+        if (!transactionCommitted) {
+          await client.query("ROLLBACK").catch(() => undefined);
+        }
+
         throw error;
       } finally {
         client.release();

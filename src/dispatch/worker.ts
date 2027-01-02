@@ -1,15 +1,22 @@
 
 import { Worker } from "bullmq";
 import { Redis } from "ioredis";
+
 import { env } from "../common/env.js";
 import { closeDatabaseConnection } from "../common/database.js";
+import { recoverPendingRefunds } from "../payments/refund-service.js";
+
 import {
   dispatchOrder,
   expireOffer,
   expireOverdueOffers,
   enqueueUndispatchedReadyOrders,
 } from "./engine.js";
-import { DISPATCH_QUEUE_NAME } from "./queue.js";
+
+import {
+  DISPATCH_QUEUE_NAME,
+  closeDispatchQueue,
+} from "./queue.js";
 
 const connection = new Redis(env.REDIS_URL, {
   maxRetriesPerRequest: null,
@@ -53,6 +60,7 @@ worker.on("failed", (job, error) => {
 let shuttingDown = false;
 let expirySweepRunning = false;
 let dispatchSweepRunning = false;
+let refundSweepRunning = false;
 
 const expiryTimer = setInterval(() => {
   if (expirySweepRunning || shuttingDown) return;
@@ -86,6 +94,33 @@ const dispatchSweepTimer = setInterval(() => {
 
 dispatchSweepTimer.unref();
 
+const runRefundSweep = async (): Promise<void> => {
+  if (refundSweepRunning || shuttingDown) return;
+
+  refundSweepRunning = true;
+
+  try {
+    const count = await recoverPendingRefunds();
+
+    if (count > 0) {
+      console.info(`Refund recovery processed ${count} candidates`);
+    }
+  } catch (error: unknown) {
+    console.error("Refund recovery sweep failed:", error);
+  } finally {
+    refundSweepRunning = false;
+  }
+};
+
+const refundSweepTimer = setInterval(() => {
+  void runRefundSweep();
+}, 15_000);
+
+refundSweepTimer.unref();
+
+// Recover eligible refunds immediately instead of waiting for the first interval.
+void runRefundSweep();
+
 let shutdownPromise: Promise<void> | undefined;
 
 const shutdown = (): Promise<void> => {
@@ -95,23 +130,32 @@ const shutdown = (): Promise<void> => {
 
   clearInterval(expiryTimer);
   clearInterval(dispatchSweepTimer);
+  clearInterval(refundSweepTimer);
 
   shutdownPromise = (async () => {
     const failures: unknown[] = [];
 
-    // Wait for sweeps already in progress.
-    while (expirySweepRunning || dispatchSweepRunning) {
+    // Wait for active database sweeps before closing shared resources.
+    while (
+      expirySweepRunning ||
+      dispatchSweepRunning ||
+      refundSweepRunning
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
-    // Stop accepting jobs and wait for active jobs to finish.
     try {
       await worker.close();
     } catch (error) {
       failures.push(error);
     }
 
-    // Close Redis only after the worker has stopped.
+    try {
+      await closeDispatchQueue();
+    } catch (error) {
+      failures.push(error);
+    }
+
     try {
       if (connection.status !== "end") {
         await connection.quit();
@@ -121,7 +165,6 @@ const shutdown = (): Promise<void> => {
       connection.disconnect();
     }
 
-    // Close PostgreSQL after background work has stopped.
     try {
       await closeDatabaseConnection();
     } catch (error) {
@@ -129,7 +172,10 @@ const shutdown = (): Promise<void> => {
     }
 
     if (failures.length > 0) {
-      console.error("Dispatch worker shutdown encountered errors:", failures);
+      console.error(
+        "Dispatch worker shutdown encountered errors:",
+        failures,
+      );
       process.exitCode = 1;
     } else {
       console.info("Tomato Live dispatch worker stopped cleanly");

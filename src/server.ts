@@ -14,17 +14,20 @@ let stopDispatchOutboxPublisher: (() => Promise<void>) | undefined;
 let shuttingDown = false;
 
 app.addHook("onClose", async () => {
-  await stopRiderPresenceMonitor?.();
+  // Stop background publishers and monitors first.
+  const stopResults = await Promise.allSettled([
+    stopRiderPresenceMonitor?.(),
+    stopDispatchOutboxPublisher?.(),
+  ]);
 
-  await stopDispatchOutboxPublisher?.();
-
-  const results = await Promise.allSettled([
+  // Attempt every resource cleanup, even if an earlier one failed.
+  const resourceResults = await Promise.allSettled([
     closeDispatchQueue(),
     closeDatabaseConnection(),
     closeRedisConnection(),
   ]);
 
-  const failures = results.filter(
+  const failures = [...stopResults, ...resourceResults].filter(
     (result) => result.status === "rejected",
   );
 
@@ -34,7 +37,12 @@ app.addHook("onClose", async () => {
       "One or more application resources failed to close",
     );
 
-    throw new Error("Application resource cleanup failed");
+    throw new AggregateError(
+      failures.map((failure) =>
+        failure.status === "rejected" ? failure.reason : failure,
+      ),
+      "Application resource cleanup failed",
+    );
   }
 
   app.log.info("Application resources closed");

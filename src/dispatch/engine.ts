@@ -46,8 +46,6 @@ const getNearbyRiders = async (
     "km",
     "WITHDIST",
     "ASC",
-    "COUNT",
-    String(MAX_CANDIDATES),
   ) as Array<[string, string]>;
 
   return result.map(([id, distance]) => ({
@@ -114,12 +112,13 @@ export const dispatchOrder = async (orderId: string): Promise<void> => {
     eligibleResult.rows.map((rider) => rider.id),
   );
 
-  const candidates = nearby.filter((rider) =>
-    eligibleIds.has(rider.id),
-  );
+  const candidates = nearby
+    .filter((rider) => eligibleIds.has(rider.id))
+    .slice(0, MAX_CANDIDATES);
 
   for (const candidate of candidates) {
     const client = await pool.connect();
+    let transactionCommitted = false;
 
     try {
       await client.query("BEGIN");
@@ -229,6 +228,7 @@ export const dispatchOrder = async (orderId: string): Promise<void> => {
 
 
       await client.query("COMMIT");
+      transactionCommitted = true;
 
       await dispatchQueue.add(
         "expire-offer",
@@ -242,16 +242,18 @@ export const dispatchOrder = async (orderId: string): Promise<void> => {
       await refreshOrderDelayReason(orderId);
       return;
     } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined);
+        if (!transactionCommitted) {
+          await client.query("ROLLBACK").catch(() => undefined);
+        }
 
-      const databaseError = error as { code?: string };
+        const databaseError = error as { code?: string };
 
-      if (databaseError.code === "23505") {
-        continue;
-      }
+        if (!transactionCommitted && databaseError.code === "23505") {
+          continue;
+        }
 
-      throw error;
-    } finally {
+        throw error;
+      } finally {
       client.release();
     }
   }
@@ -300,6 +302,7 @@ export const expireOffer = async (offerId: string): Promise<void> => {
   if (!orderId) return;
 
   const client = await pool.connect();
+  let transactionCommitted = false;
 
   try {
     await client.query("BEGIN");
@@ -349,9 +352,13 @@ export const expireOffer = async (offerId: string): Promise<void> => {
     );
 
     await client.query("COMMIT");
+    transactionCommitted = true;
     await refreshOrderDelayReason(orderId);
   } catch (error) {
-    await client.query("ROLLBACK").catch(() => undefined);
+    if (!transactionCommitted) {
+      await client.query("ROLLBACK").catch(() => undefined);
+    }
+
     throw error;
   } finally {
     client.release();
@@ -369,7 +376,20 @@ export const expireOverdueOffers = async (): Promise<void> => {
      LIMIT 50`,
   );
 
+  const failures: unknown[] = [];
+
   for (const offer of result.rows) {
-    await expireOffer(offer.id);
+    try {
+      await expireOffer(offer.id);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new AggregateError(
+      failures,
+      `Failed to expire ${failures.length} overdue offer(s)`,
+    );
   }
 };

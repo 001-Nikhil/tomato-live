@@ -15,14 +15,18 @@ process.env.REDIS_URL =
   process.env.TEST_REDIS_URL ?? "redis://localhost:6380/1";
 process.env.NODE_ENV = "test";
 process.env.EVAL_ENABLED = "true";
-process.env.JWT_SECRET =
-  "tomato-live-test-jwt-secret-at-least-32-characters";
+process.env.JWT_SECRET = "tomato-live-test-jwt-secret-at-least-32-characters";
 process.env.WEBHOOK_SECRET =
   "tomato-live-test-webhook-secret-at-least-32-characters";
 
 const { buildApp } = await import("../src/app.js");
 const { pool } = await import("../src/common/database.js");
 const { redis } = await import("../src/common/redis.js");
+const {
+  processRefund,
+  recoverPendingRefunds,
+  setRefundProviderForTests,
+} = await import("../src/payments/refund-service.js");
 
 const app = await buildApp({ logger: false });
 const testAddress = await app.listen({
@@ -36,11 +40,90 @@ let rider: { id: string; token: string; capacity: number };
 let createdOrderId: string;
 let createdOrderTotal: number;
 
+const webhookSecret = "tomato-live-test-webhook-secret-at-least-32-characters";
+
+async function createRefundTestOrder() {
+  assert.ok(customer?.token, "Customer token is missing");
+  assert.ok(restaurant?.id, "Restaurant ID is missing");
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/api/orders",
+    headers: {
+      authorization: `Bearer ${customer.token}`,
+      "idempotency-key": `refund-test-${randomUUID()}`,
+    },
+    payload: {
+      restaurant_id: restaurant.id,
+      items: [
+        {
+          name: "Refund Integration Meal",
+          price: 150,
+          qty: 2,
+        },
+      ],
+      delivery: {
+        lat: 25.6093,
+        lng: 85.1376,
+      },
+    },
+  });
+
+  assert.equal(response.statusCode, 201, response.body);
+
+  const body = response.json();
+  const order = body.order ?? body;
+
+  assert.ok(order.id);
+  assert.ok(Number.isFinite(Number(order.total)));
+
+  return {
+    id: order.id as string,
+    total: Number(order.total),
+  };
+}
+
+async function sendSuccessfulPaymentWebhook(
+  orderId: string,
+  amount: number,
+  eventId = `refund-payment-${randomUUID()}`,
+) {
+  const timestamp = Math.floor(Date.now() / 1000);
+
+  const body = JSON.stringify({
+    id: eventId,
+    type: "payment.succeeded",
+    data: {
+      order_id: orderId,
+      amount,
+    },
+  });
+
+  const signature = `t=${timestamp},v1=${createHmac("sha256", webhookSecret)
+    .update(`${timestamp}.`)
+    .update(Buffer.from(body))
+    .digest("hex")}`;
+
+  return app.inject({
+    method: "POST",
+    url: "/api/payments/webhook",
+    headers: {
+      "content-type": "application/json",
+      "x-signature": signature,
+    },
+    payload: body,
+  });
+}
+
 after(async () => {
   await app.close();
   await pool.end();
   redis.disconnect();
 });
+
+// -----------------------------------------------------------------------------
+// Health and evaluation actor tests
+// -----------------------------------------------------------------------------
 
 test("GET /health returns service health", async () => {
   const response = await app.inject({
@@ -95,8 +178,12 @@ test("evaluation actors can be created", async () => {
   assert.ok(customer.token);
   assert.ok(restaurant.id);
   assert.ok(restaurant.token);
-  assert.ok(body.riders[0].token);
+  assert.ok(rider.token);
 });
+
+// -----------------------------------------------------------------------------
+// Order creation and payment webhook tests
+// -----------------------------------------------------------------------------
 
 test("POST /api/orders creates an order and enforces idempotency", async () => {
   assert.ok(customer?.token, "Customer actor was not initialized");
@@ -129,11 +216,7 @@ test("POST /api/orders creates an order and enforces idempotency", async () => {
     payload,
   });
 
-  assert.equal(
-    firstResponse.statusCode,
-    201,
-    firstResponse.body,
-  );
+  assert.equal(firstResponse.statusCode, 201, firstResponse.body);
 
   const firstBody = firstResponse.json();
   const firstOrder = firstBody.order ?? firstBody;
@@ -144,6 +227,7 @@ test("POST /api/orders creates an order and enforces idempotency", async () => {
 
   createdOrderId = firstOrder.id;
   createdOrderTotal = Number(firstOrder.total);
+
   assert.ok(Number.isFinite(createdOrderTotal));
 
   const duplicateResponse = await app.inject({
@@ -156,11 +240,7 @@ test("POST /api/orders creates an order and enforces idempotency", async () => {
     payload,
   });
 
-  assert.equal(
-    duplicateResponse.statusCode,
-    200,
-    duplicateResponse.body,
-  );
+  assert.equal(duplicateResponse.statusCode, 200, duplicateResponse.body);
 
   const duplicateBody = duplicateResponse.json();
   const duplicateOrder = duplicateBody.order ?? duplicateBody;
@@ -186,16 +266,8 @@ test("POST /api/orders creates an order and enforces idempotency", async () => {
     },
   });
 
-  assert.equal(
-    conflictingResponse.statusCode,
-    422,
-    conflictingResponse.body,
-  );
-
-  assert.equal(
-    conflictingResponse.json().error.code,
-    "IDEMPOTENCY_KEY_REUSED",
-  );
+  assert.equal(conflictingResponse.statusCode, 422, conflictingResponse.body);
+  assert.equal(conflictingResponse.json().error.code, "IDEMPOTENCY_KEY_REUSED");
 });
 
 test("restaurant cannot accept an order while payment is pending", async () => {
@@ -213,12 +285,8 @@ test("restaurant cannot accept an order while payment is pending", async () => {
   });
 
   assert.equal(response.statusCode, 409);
-  assert.equal(
-    response.json().error.code,
-    "PAYMENT_PENDING",
-  );
+  assert.equal(response.json().error.code, "PAYMENT_PENDING");
 });
-
 
 test("payment webhook rejects invalid signatures", async () => {
   const timestamp = Math.floor(Date.now() / 1000);
@@ -243,21 +311,15 @@ test("payment webhook rejects invalid signatures", async () => {
   });
 
   assert.equal(response.statusCode, 401);
-  assert.equal(
-    response.json().error.code,
-    "INVALID_WEBHOOK_SIGNATURE",
-  );
+  assert.equal(response.json().error.code, "INVALID_WEBHOOK_SIGNATURE");
 });
 
 test("payment webhook validates timestamps, amounts and event idempotency", async () => {
-  const secret =
-    "tomato-live-test-webhook-secret-at-least-32-characters";
-
   const eventId = `payment-${randomUUID()}`;
   const timestamp = Math.floor(Date.now() / 1000);
 
   const sign = (body: string, time: number) =>
-    `t=${time},v1=${createHmac("sha256", secret)
+    `t=${time},v1=${createHmac("sha256", webhookSecret)
       .update(`${time}.`)
       .update(Buffer.from(body))
       .digest("hex")}`;
@@ -297,7 +359,6 @@ test("payment webhook validates timestamps, amounts and event idempotency", asyn
   assert.equal(duplicate.statusCode, 200, duplicate.body);
   assert.equal(duplicate.json().duplicate, true);
 
-  // Reusing an event ID with a different payload must be rejected.
   const conflictingBody = JSON.stringify({
     id: eventId,
     type: "payment.failed",
@@ -320,7 +381,6 @@ test("payment webhook validates timestamps, amounts and event idempotency", asyn
   assert.equal(conflict.statusCode, 409);
   assert.equal(conflict.json().error.code, "WEBHOOK_ID_REUSED");
 
-  // A correctly signed but expired timestamp must be rejected.
   const staleTimestamp = timestamp - 301;
 
   const stale = await app.inject({
@@ -334,12 +394,8 @@ test("payment webhook validates timestamps, amounts and event idempotency", asyn
   });
 
   assert.equal(stale.statusCode, 401);
-  assert.equal(
-    stale.json().error.code,
-    "WEBHOOK_TIMESTAMP_EXPIRED",
-  );
+  assert.equal(stale.json().error.code, "WEBHOOK_TIMESTAMP_EXPIRED");
 
-  // A valid signature cannot authorize an incorrect payment amount.
   const wrongAmountBody = JSON.stringify({
     id: `wrong-amount-${randomUUID()}`,
     type: "payment.succeeded",
@@ -360,10 +416,7 @@ test("payment webhook validates timestamps, amounts and event idempotency", asyn
   });
 
   assert.equal(wrongAmount.statusCode, 409);
-  assert.equal(
-    wrongAmount.json().error.code,
-    "PAYMENT_AMOUNT_MISMATCH",
-  );
+  assert.equal(wrongAmount.json().error.code, "PAYMENT_AMOUNT_MISMATCH");
 
   const result = await pool.query(
     "SELECT payment_status FROM orders WHERE id = $1",
@@ -372,6 +425,456 @@ test("payment webhook validates timestamps, amounts and event idempotency", asyn
 
   assert.equal(result.rows[0].payment_status, "PAID");
 });
+
+// -----------------------------------------------------------------------------
+// Refund integration tests
+// -----------------------------------------------------------------------------
+
+async function createPaidCancelledRefundTestOrder() {
+  const order = await createRefundTestOrder();
+
+  const paymentResponse = await sendSuccessfulPaymentWebhook(
+    order.id,
+    order.total,
+  );
+
+  assert.equal(paymentResponse.statusCode, 200, paymentResponse.body);
+
+  const cancellation = await pool.query(
+    `
+      UPDATE orders
+      SET status = 'CANCELLED'
+      WHERE id = $1
+        AND payment_status = 'PAID'
+      RETURNING id
+    `,
+    [order.id],
+  );
+
+  assert.equal(
+    cancellation.rowCount,
+    1,
+    "Could not prepare a paid, cancelled refund test order",
+  );
+
+  return order;
+}
+
+test("paid order cancellation creates and processes exactly one refund", async () => {
+  const order = await createRefundTestOrder();
+
+  const paymentResponse = await sendSuccessfulPaymentWebhook(
+    order.id,
+    order.total,
+  );
+
+  assert.equal(paymentResponse.statusCode, 200, paymentResponse.body);
+
+  const paidOrder = await pool.query(
+    "SELECT payment_status FROM orders WHERE id = $1",
+    [order.id],
+  );
+
+  assert.equal(paidOrder.rows[0]?.payment_status, "PAID");
+
+  const cancellationResponse = await app.inject({
+    method: "POST",
+    url: `/api/orders/${order.id}/status`,
+    headers: {
+      authorization: `Bearer ${customer.token}`,
+    },
+    payload: {
+      status: "CANCELLED",
+    },
+  });
+
+  assert.equal(cancellationResponse.statusCode, 200, cancellationResponse.body);
+
+  const result = await pool.query(
+    `
+      SELECT
+        o.status AS order_status,
+        o.payment_status,
+        r.id AS refund_id,
+        r.amount::text AS refund_amount,
+        r.status AS refund_status,
+        r.provider_ref
+      FROM orders o
+      LEFT JOIN refunds r ON r.order_id = o.id
+      WHERE o.id = $1
+    `,
+    [order.id],
+  );
+
+  assert.equal(result.rowCount, 1);
+
+  const row = result.rows[0];
+  assert.ok(row, "Order/refund query returned no row");
+
+  assert.equal(row.order_status, "CANCELLED");
+  assert.equal(row.payment_status, "REFUNDED");
+  assert.ok(row.refund_id);
+  assert.equal(Number(row.refund_amount), order.total);
+  assert.equal(row.refund_status, "SUCCEEDED");
+  assert.ok(String(row.provider_ref).startsWith("test-refund-"));
+
+  const count = await pool.query(
+    "SELECT COUNT(*)::int AS count FROM refunds WHERE order_id = $1",
+    [order.id],
+  );
+
+  assert.equal(count.rows[0]?.count, 1);
+});
+
+test("payment received after cancellation creates and processes a refund", async () => {
+  const order = await createRefundTestOrder();
+
+  const cancellationResponse = await app.inject({
+    method: "POST",
+    url: `/api/orders/${order.id}/status`,
+    headers: {
+      authorization: `Bearer ${customer.token}`,
+    },
+    payload: {
+      status: "CANCELLED",
+    },
+  });
+
+  assert.equal(cancellationResponse.statusCode, 200, cancellationResponse.body);
+
+  const beforePayment = await pool.query(
+    `
+      SELECT
+        o.status,
+        o.payment_status,
+        COUNT(r.id)::int AS refund_count
+      FROM orders o
+      LEFT JOIN refunds r ON r.order_id = o.id
+      WHERE o.id = $1
+      GROUP BY o.id
+    `,
+    [order.id],
+  );
+
+  assert.equal(beforePayment.rows[0]?.status, "CANCELLED");
+  assert.equal(beforePayment.rows[0]?.payment_status, "PENDING");
+  assert.equal(beforePayment.rows[0]?.refund_count, 0);
+
+  const eventId = `late-payment-${randomUUID()}`;
+
+  const paymentResponse = await sendSuccessfulPaymentWebhook(
+    order.id,
+    order.total,
+    eventId,
+  );
+
+  assert.equal(paymentResponse.statusCode, 200, paymentResponse.body);
+
+  const duplicateResponse = await sendSuccessfulPaymentWebhook(
+    order.id,
+    order.total,
+    eventId,
+  );
+
+  assert.equal(duplicateResponse.statusCode, 200, duplicateResponse.body);
+  assert.equal(duplicateResponse.json().duplicate, true);
+
+  const result = await pool.query(
+    `
+      SELECT
+        o.status AS order_status,
+        o.payment_status,
+        r.id AS refund_id,
+        r.amount::text AS refund_amount,
+        r.status AS refund_status,
+        r.provider_ref
+      FROM orders o
+      LEFT JOIN refunds r ON r.order_id = o.id
+      WHERE o.id = $1
+    `,
+    [order.id],
+  );
+
+  assert.equal(result.rowCount, 1);
+
+  const row = result.rows[0];
+  assert.ok(row, "Order/refund query returned no row");
+
+  assert.equal(row.order_status, "CANCELLED");
+  assert.equal(row.payment_status, "REFUNDED");
+  assert.ok(row.refund_id);
+  assert.equal(Number(row.refund_amount), order.total);
+  assert.equal(row.refund_status, "SUCCEEDED");
+  assert.ok(String(row.provider_ref).startsWith("test-refund-"));
+
+  const count = await pool.query(
+    "SELECT COUNT(*)::int AS count FROM refunds WHERE order_id = $1",
+    [order.id],
+  );
+
+  assert.equal(count.rows[0]?.count, 1);
+});
+
+// Concurrent calls must not cause multiple provider attempts for one refund.
+test("concurrent refund processing executes exactly one provider attempt", async () => {
+  const order = await createPaidCancelledRefundTestOrder();
+
+  const inserted = await pool.query(
+    `
+      INSERT INTO refunds (order_id, amount, status)
+      VALUES ($1, $2, 'PENDING')
+      RETURNING id
+    `,
+    [order.id, order.total],
+  );
+
+  const refundId = inserted.rows[0]?.id as string;
+
+  assert.ok(refundId, "Refund was not inserted");
+
+  await Promise.all(
+    Array.from({ length: 12 }, () => processRefund(refundId)),
+  );
+
+  const result = await pool.query(
+    `
+      SELECT
+        status,
+        attempt_count,
+        provider_ref,
+        lease_expires_at
+      FROM refunds
+      WHERE id = $1
+    `,
+    [refundId],
+  );
+
+  assert.equal(result.rowCount, 1);
+
+  const refund = result.rows[0];
+
+  assert.equal(refund.status, "SUCCEEDED");
+  assert.equal(refund.attempt_count, 1);
+  assert.ok(String(refund.provider_ref).startsWith("test-refund-"));
+  assert.equal(refund.lease_expires_at, null);
+
+  const count = await pool.query(
+    "SELECT COUNT(*)::int AS count FROM refunds WHERE order_id = $1",
+    [order.id],
+  );
+
+  assert.equal(count.rows[0]?.count, 1);
+});
+
+// Expired PROCESSING leases must be picked up by the recovery sweep.
+test("refund recovery reprocesses a refund with an expired lease", async () => {
+  const order = await createPaidCancelledRefundTestOrder();
+
+  const inserted = await pool.query(
+    `
+      INSERT INTO refunds (
+        order_id,
+        amount,
+        status,
+        provider,
+        attempt_count,
+        lease_expires_at,
+        next_attempt_at,
+        last_attempt_at
+      )
+      VALUES (
+        $1,
+        $2,
+        'PROCESSING',
+        'simulated-test',
+        1,
+        NOW() - INTERVAL '10 seconds',
+        NOW() - INTERVAL '10 seconds',
+        NOW() - INTERVAL '20 seconds'
+      )
+      RETURNING id
+    `,
+    [order.id, order.total],
+  );
+
+  const refundId = inserted.rows[0]?.id as string;
+
+  assert.ok(refundId, "Refund was not inserted");
+
+  const recoveredCount = await recoverPendingRefunds();
+
+  assert.ok(
+    recoveredCount >= 1,
+    `Expected at least one recovered refund, got ${recoveredCount}`,
+  );
+
+  const result = await pool.query(
+    `
+      SELECT
+        status,
+        attempt_count,
+        provider_ref,
+        lease_expires_at
+      FROM refunds
+      WHERE id = $1
+    `,
+    [refundId],
+  );
+
+  assert.equal(result.rowCount, 1);
+
+  const refund = result.rows[0];
+
+  assert.equal(refund.status, "SUCCEEDED");
+  assert.equal(refund.attempt_count, 2);
+  assert.ok(String(refund.provider_ref).startsWith("test-refund-"));
+  assert.equal(refund.lease_expires_at, null);
+
+  const orderResult = await pool.query(
+    "SELECT payment_status FROM orders WHERE id = $1",
+    [order.id],
+  );
+
+  assert.equal(orderResult.rows[0]?.payment_status, "REFUNDED");
+});
+
+test("stale refund worker cannot overwrite a newer worker's result", async () => {
+  const order = await createPaidCancelledRefundTestOrder();
+
+  const inserted = await pool.query(
+    `
+      INSERT INTO refunds (order_id, amount, status)
+      VALUES ($1, $2, 'PENDING')
+      RETURNING id
+    `,
+    [order.id, order.total],
+  );
+
+  const refundId = inserted.rows[0]?.id as string;
+
+  assert.ok(refundId, "Refund was not inserted");
+
+  let releaseFirstProvider!: (
+    result: {
+      success: boolean;
+      providerRef: string | null;
+      failureReason: string | null;
+    },
+  ) => void;
+
+  let notifyFirstProviderStarted!: () => void;
+
+  const firstProviderStarted = new Promise<void>((resolve) => {
+    notifyFirstProviderStarted = resolve;
+  });
+
+  const firstProviderResult = new Promise<{
+    success: boolean;
+    providerRef: string | null;
+    failureReason: string | null;
+  }>((resolve) => {
+    releaseFirstProvider = resolve;
+  });
+
+  let providerCalls = 0;
+
+  setRefundProviderForTests({
+    name: "controlled-test",
+    supportsIdempotency: true,
+
+    async refund() {
+      providerCalls++;
+
+      if (providerCalls === 1) {
+        notifyFirstProviderStarted();
+        return firstProviderResult;
+      }
+
+      return {
+        success: true,
+        providerRef: "test-refund-newer-attempt",
+        failureReason: null,
+      };
+    },
+  });
+
+  try {
+    // Worker A claims the refund and waits for its provider response.
+    const firstAttempt = processRefund(refundId);
+
+    await firstProviderStarted;
+
+    // Simulate Worker A's lease expiring.
+    const expired = await pool.query(
+      `
+        UPDATE refunds
+        SET lease_expires_at = NOW() - INTERVAL '1 second'
+        WHERE id = $1
+          AND status = 'PROCESSING'
+      `,
+      [refundId],
+    );
+
+    assert.equal(expired.rowCount, 1);
+
+    // Worker B claims the expired refund and completes it.
+    await processRefund(refundId);
+
+    // Worker A finally receives its old provider response.
+    releaseFirstProvider({
+      success: true,
+      providerRef: "test-refund-stale-attempt",
+      failureReason: null,
+    });
+
+    await firstAttempt;
+
+    const result = await pool.query(
+      `
+        SELECT
+          r.status AS refund_status,
+          r.attempt_count,
+          r.provider_ref,
+          r.lease_token,
+          r.lease_expires_at,
+          o.payment_status
+        FROM refunds r
+        JOIN orders o ON o.id = r.order_id
+        WHERE r.id = $1
+      `,
+      [refundId],
+    );
+
+    assert.equal(result.rowCount, 1);
+
+    const refund = result.rows[0];
+
+    assert.equal(refund.refund_status, "SUCCEEDED");
+    assert.equal(refund.attempt_count, 2);
+    assert.equal(
+      refund.provider_ref,
+      "test-refund-newer-attempt",
+    );
+    assert.equal(refund.lease_token, null);
+    assert.equal(refund.lease_expires_at, null);
+    assert.equal(refund.payment_status, "REFUNDED");
+    assert.equal(providerCalls, 2);
+  } finally {
+    // Never leave the first provider promise hanging if an assertion fails.
+    releaseFirstProvider({
+      success: true,
+      providerRef: "test-refund-stale-attempt",
+      failureReason: null,
+    });
+
+    setRefundProviderForTests(undefined);
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Order authorization and support tests
+// -----------------------------------------------------------------------------
+
 test("GET /api/orders/:id enforces role ownership", async () => {
   assert.ok(createdOrderId, "Order was not created");
   assert.ok(customer?.token, "Customer token is missing");
@@ -451,6 +954,7 @@ test("GET /api/orders/:id enforces role ownership", async () => {
 
   assert.equal(missingOrderResponse.statusCode, 404);
 });
+
 test("support distinguishes an active pending offer from no available rider", async () => {
   assert.ok(createdOrderId, "Order was not created");
   assert.ok(customer?.token, "Customer token is missing");
@@ -538,6 +1042,11 @@ test("support distinguishes an active pending offer from no available rider", as
     );
   }
 });
+
+// -----------------------------------------------------------------------------
+// Server-sent events (SSE) order tracking test
+// -----------------------------------------------------------------------------
+
 test("order tracking streams an initial snapshot and live status updates", async () => {
   assert.ok(createdOrderId, "Order was not created");
   assert.ok(customer?.token, "Customer token is missing");
@@ -634,11 +1143,7 @@ test("order tracking streams an initial snapshot and live status updates", async
       },
     });
 
-    assert.equal(
-      updateResponse.statusCode,
-      200,
-      updateResponse.body,
-    );
+    assert.equal(updateResponse.statusCode, 200, updateResponse.body);
 
     const update = await readEvent();
 
@@ -646,14 +1151,12 @@ test("order tracking streams an initial snapshot and live status updates", async
     assert.equal(update.order.id, createdOrderId);
     assert.equal(update.order.status, "ACCEPTED");
 
-    // Snapshot includes ETA information.
     assert.ok(snapshot.eta);
     assert.equal(snapshot.eta.available, false);
 
     assert.ok(rider?.id, "Rider ID is missing");
     assert.ok(rider?.token, "Rider token is missing");
 
-    // Assign the test rider directly to isolate tracking notifications.
     const assignment = await pool.query(
       `
         UPDATE orders
@@ -690,11 +1193,7 @@ test("order tracking streams an initial snapshot and live status updates", async
       },
     });
 
-    assert.equal(
-      locationResponse.statusCode,
-      200,
-      locationResponse.body,
-    );
+    assert.equal(locationResponse.statusCode, 200, locationResponse.body);
 
     const locationEvent = await readEvent();
 
@@ -711,6 +1210,7 @@ test("order tracking streams an initial snapshot and live status updates", async
     assert.equal(etaEvent.eta.available, true);
     assert.equal(typeof etaEvent.eta.eta_minutes, "number");
     assert.ok(etaEvent.eta.eta_minutes >= 0);
+
     await reader.cancel();
   } finally {
     controller.abort();

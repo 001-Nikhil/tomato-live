@@ -3,13 +3,19 @@ import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 
 import { pool } from "../common/database.js";
-import { checkRedisConnection, redis } from "../common/redis.js";
+import {
+  checkRedisConnection,
+  updateRiderLocationIfNewer,
+} from "../common/redis.js";
 import { requireRoles } from "../auth/guards.js";
 import {
   refreshOrderDelayReason,
   refreshRiderDelayReasons,
 } from "../support/service.js";
 import { publishRiderTrackingUpdate } from "../orders/tracking.js";
+import {
+  markRiderOfflineIfVersionMatches,
+} from "./location.js";
 
 const paramsSchema = z.object({
   id: z.string().uuid(),
@@ -212,117 +218,126 @@ const riderRoutes: FastifyPluginAsync = async (app) => {
       200: locationSuccessResponseSchema,
       400: riderErrorResponseSchema,
       404: riderErrorResponseSchema,
+      409: riderErrorResponseSchema,
       503: riderErrorResponseSchema,
     },
   },
   preHandler: requireRoles("rider"),
 },
-    async (request, reply) => {
-      const paramsResult = paramsSchema.safeParse(request.params);
+  async (request, reply) => {
+    const paramsResult = paramsSchema.safeParse(request.params);
 
-      if (!paramsResult.success) {
-        return sendError(
-          reply,
-          400,
-          "INVALID_RIDER_ID",
-          "A valid rider ID is required",
-          paramsResult.error.issues,
-        );
-      }
+    if (!paramsResult.success) {
+      return sendError(
+        reply,
+        400,
+        "INVALID_RIDER_ID",
+        "A valid rider ID is required",
+        paramsResult.error.issues,
+      );
+    }
 
-      const bodyResult = locationSchema.safeParse(request.body);
+    const bodyResult = locationSchema.safeParse(request.body);
 
-      if (!bodyResult.success) {
-        return sendError(
-          reply,
-          400,
-          "INVALID_LOCATION",
-          "Location must contain valid latitude and longitude",
-          bodyResult.error.issues,
-        );
-      }
+    if (!bodyResult.success) {
+      return sendError(
+        reply,
+        400,
+        "INVALID_LOCATION",
+        "Location must contain valid latitude and longitude",
+        bodyResult.error.issues,
+      );
+    }
 
-      const riderId = paramsResult.data.id;
-      const userId = request.user.sub;
-      const { lat, lng } = bodyResult.data;
+    const riderId = paramsResult.data.id;
+    const userId = request.user.sub;
+    const { lat, lng } = bodyResult.data;
 
-      const riderResult = await pool.query<{ id: string }>(
-        `SELECT id
-         FROM riders
-         WHERE id = $1 AND user_id = $2`,
-        [riderId, userId],
+    const updateResult = await pool.query<{
+      id: string;
+      online: boolean;
+      last_seen_at: Date;
+      location_version: string;
+    }>(
+      `UPDATE riders
+      SET online = TRUE,
+          last_seen_at = NOW(),
+          location_version = location_version + 1,
+          updated_at = NOW()
+      WHERE id = $1 AND user_id = $2
+      RETURNING id, online, last_seen_at, location_version`,
+      [riderId, userId],
+    );
+
+    const rider = updateResult.rows[0];
+
+    if (!rider) {
+      return sendError(
+        reply,
+        404,
+        "RIDER_NOT_FOUND",
+        "Rider profile was not found",
+      );
+    }
+
+    try {
+      await checkRedisConnection();
+
+      const locationUpdated = await updateRiderLocationIfNewer(
+        riderId,
+        lng,
+        lat,
+        rider.location_version,
       );
 
-      if (riderResult.rowCount === 0) {
+      if (!locationUpdated) {
         return sendError(
           reply,
-          404,
-          "RIDER_NOT_FOUND",
-          "Rider profile was not found",
+          409,
+          "LOCATION_UPDATE_SUPERSEDED",
+          "A newer rider location update has already been processed",
         );
       }
+        } catch (error) {
+      request.log.error(
+        error,
+        "Failed to update rider location in Redis",
+      );
 
       try {
-        await checkRedisConnection();
-
-        await redis.geoadd(
-          "riders:locations",
-          lng,
-          lat,
+        await markRiderOfflineIfVersionMatches(
           riderId,
+          userId,
+          rider.location_version,
         );
-      } catch (error) {
+      } catch (offlineError) {
         request.log.error(
-          error,
-          "Failed to update rider location in Redis",
-        );
-
-        return sendError(
-          reply,
-          503,
-          "LOCATION_SERVICE_UNAVAILABLE",
-          "Rider location service is temporarily unavailable",
+          offlineError,
+          "Failed to mark rider offline after Redis location failure",
         );
       }
 
-      const updateResult = await pool.query<{
-        id: string;
-        online: boolean;
-        last_seen_at: Date;
-      }>(
-        `UPDATE riders
-         SET online = TRUE,
-             last_seen_at = NOW(),
-             updated_at = NOW()
-         WHERE id = $1 AND user_id = $2
-         RETURNING id, online, last_seen_at`,
-        [riderId, userId],
+      return sendError(
+        reply,
+        503,
+        "LOCATION_SERVICE_UNAVAILABLE",
+        "Rider location service is temporarily unavailable",
       );
+    }
 
-      const rider = updateResult.rows[0];
+    await publishRiderTrackingUpdate(riderId, lat, lng);
+    await refreshRiderDelayReasons(riderId);
 
-      if (!rider) {
-        return sendError(
-          reply,
-          404,
-          "RIDER_NOT_FOUND",
-          "Rider profile was not found",
-        );
-      }
-
-      await publishRiderTrackingUpdate(riderId, lat, lng);
-      await refreshRiderDelayReasons(riderId);
-
-      return reply.code(200).send({
-        message: "Rider location updated successfully",
-        rider: {
-          id: rider.id,
-          online: rider.online,
-          last_seen_at: rider.last_seen_at,
-        },
-        location: { lat, lng },
-      });
-    },
+    return reply.code(200).send({
+      message: "Rider location updated successfully",
+      rider: {
+        id: rider.id,
+        online: rider.online,
+        last_seen_at: rider.last_seen_at,
+      },
+      location: { lat, lng },
+    });
+  },
   );
 
   // List pending, unexpired offers belonging to this rider.
@@ -510,6 +525,7 @@ const riderRoutes: FastifyPluginAsync = async (app) => {
 }
 
       const client = await pool.connect();
+      let transactionCommitted = false;
 
       try {
         await client.query("BEGIN");
@@ -624,6 +640,7 @@ const riderRoutes: FastifyPluginAsync = async (app) => {
   );
 
   await client.query("COMMIT");
+  transactionCommitted = true;
 
   return sendError(
     reply,
@@ -660,7 +677,7 @@ const riderRoutes: FastifyPluginAsync = async (app) => {
           );
 
           await client.query("COMMIT");
-
+          transactionCommitted = true;
           return sendError(
             reply,
             409,
@@ -762,8 +779,16 @@ const riderRoutes: FastifyPluginAsync = async (app) => {
         );
 
         await client.query("COMMIT");
+        transactionCommitted = true;
 
-        await refreshOrderDelayReason(orderId);
+        try {
+          await refreshOrderDelayReason(orderId);
+        } catch (error) {
+          request.log.error(
+            { err: error, orderId },
+            "Failed to refresh order delay reason after rider accepted offer",
+          );
+        }
 
         return reply.code(200).send({
           message: "Offer accepted successfully",
@@ -784,7 +809,10 @@ const riderRoutes: FastifyPluginAsync = async (app) => {
           },
         });
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        if (!transactionCommitted) {
+          await client.query("ROLLBACK").catch(() => undefined);
+        }
+
         throw error;
       } finally {
         client.release();
