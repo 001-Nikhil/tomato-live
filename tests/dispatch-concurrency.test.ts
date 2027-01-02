@@ -27,6 +27,14 @@ const { dispatchOrder, expireOffer } =
   await import("../src/dispatch/engine.js");
 const { dispatchQueue, closeDispatchQueue } =
   await import("../src/dispatch/queue.js");
+const { publishPendingDispatches } =
+  await import("../src/dispatch/outbox.js");
+const {
+  updateRiderLocationIfNewer,
+} = await import("../src/common/redis.js");
+const {
+  markRiderOfflineIfVersionMatches,
+} = await import("../src/riders/location.js");
 
 const app = await buildApp({ logger: false });
 
@@ -558,3 +566,492 @@ test(
     }
   },
 );
+
+
+test(
+  "stale Redis GEO members cannot crowd out eligible riders",
+  async () => {
+    const fixture = await createFixture(2, 1);
+    const orderId = fixture.orderIds[0]!;
+    const staleRiderIds = Array.from(
+      { length: 51 },
+      () => randomUUID(),
+    );
+
+    try {
+      const restaurantLatitude = -35.1234;
+      const restaurantLongitude = -120.5678;
+
+      // Move the valid rider approximately 500 metres away.
+      await redis.zrem("riders:locations", fixture.riderId);
+
+      await redis.geoadd(
+        "riders:locations",
+        restaurantLongitude + 0.005,
+        restaurantLatitude,
+        fixture.riderId,
+      );
+
+      // Add 51 stale members closer to the restaurant.
+      for (const staleRiderId of staleRiderIds) {
+        await redis.geoadd(
+          "riders:locations",
+          restaurantLongitude,
+          restaurantLatitude,
+          staleRiderId,
+        );
+      }
+
+      await dispatchOrder(orderId);
+
+      const offer = await pool.query<{
+        rider_id: string;
+        status: string;
+      }>(
+        `SELECT rider_id, status
+         FROM offers
+         WHERE order_id = $1
+           AND status = 'PENDING'`,
+        [orderId],
+      );
+
+      assert.equal(
+        offer.rowCount,
+        1,
+        "Expected a pending offer despite stale Redis members",
+      );
+
+      assert.equal(offer.rows[0]?.rider_id, fixture.riderId);
+      assert.equal(offer.rows[0]?.status, "PENDING");
+
+      const rider = await pool.query<{
+        reserved_load: number;
+      }>(
+        "SELECT reserved_load FROM riders WHERE id = $1",
+        [fixture.riderId],
+      );
+
+      assert.equal(rider.rows[0]?.reserved_load, 1);
+    } finally {
+      await redis.zrem("riders:locations", ...staleRiderIds);
+      await cleanupFixture(fixture);
+    }
+  },
+);
+
+test(
+  "outbox publisher enqueues pending dispatches and marks them ENQUEUED",
+  async () => {
+    const fixture = await createFixture(1, 1);
+
+    try {
+      const orderId = fixture.orderIds[0]!;
+
+      await pool.query(
+        `INSERT INTO dispatch_outbox (order_id)
+         VALUES ($1)`,
+        [orderId],
+      );
+
+      const enqueued: string[] = [];
+
+      const published = await publishPendingDispatches(
+        async (_name, data, _options) => {
+          enqueued.push(data.orderId);
+        },
+      );
+
+      assert.equal(published, 1);
+      assert.deepEqual(enqueued, [orderId]);
+
+      const result = await pool.query<{
+        status: string;
+        lease_token: string | null;
+        lease_expires_at: Date | null;
+        attempt_count: number;
+        enqueued_at: Date | null;
+      }>(
+        `SELECT status, lease_token, lease_expires_at,
+                attempt_count, enqueued_at
+         FROM dispatch_outbox
+         WHERE order_id = $1`,
+        [orderId],
+      );
+
+      assert.equal(result.rows[0]?.status, "ENQUEUED");
+      assert.equal(result.rows[0]?.lease_token, null);
+      assert.equal(result.rows[0]?.lease_expires_at, null);
+      assert.equal(result.rows[0]?.attempt_count, 1);
+      assert.ok(result.rows[0]?.enqueued_at);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  },
+);
+
+test(
+  "outbox publisher releases lease and schedules retry after enqueue failure",
+  async () => {
+    const fixture = await createFixture(1, 1);
+
+    try {
+      const orderId = fixture.orderIds[0]!;
+
+      await pool.query(
+        `INSERT INTO dispatch_outbox (order_id)
+         VALUES ($1)`,
+        [orderId],
+      );
+
+      await assert.rejects(
+        publishPendingDispatches(async () => {
+          throw new Error("Simulated Redis failure");
+        }),
+        AggregateError,
+      );
+
+      const result = await pool.query<{
+        status: string;
+        lease_token: string | null;
+        lease_expires_at: Date | null;
+        attempt_count: number;
+        available_at: Date;
+        last_error: string | null;
+      }>(
+        `SELECT status, lease_token, lease_expires_at,
+                attempt_count, available_at, last_error
+         FROM dispatch_outbox
+         WHERE order_id = $1`,
+        [orderId],
+      );
+
+      const row = result.rows[0]!;
+
+      assert.equal(row.status, "PENDING");
+      assert.equal(row.lease_token, null);
+      assert.equal(row.lease_expires_at, null);
+      assert.equal(row.attempt_count, 1);
+      assert.ok(row.available_at.getTime() > Date.now());
+      assert.equal(row.last_error, "Simulated Redis failure");
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  },
+);
+
+test(
+  "outbox publisher recovers rows with expired leases",
+  async () => {
+    const fixture = await createFixture(1, 1);
+
+    try {
+      const orderId = fixture.orderIds[0]!;
+
+      await pool.query(
+        `INSERT INTO dispatch_outbox (
+           order_id,
+           lease_token,
+           lease_expires_at
+         )
+         VALUES (
+           $1,
+           $2,
+           NOW() - INTERVAL '10 seconds'
+         )`,
+        [orderId, randomUUID()],
+      );
+
+      const enqueued: string[] = [];
+
+      const published = await publishPendingDispatches(
+        async (_name, data, _options) => {
+          enqueued.push(data.orderId);
+        },
+      );
+
+      assert.equal(published, 1);
+      assert.deepEqual(enqueued, [orderId]);
+
+      const result = await pool.query<{
+        status: string;
+        lease_token: string | null;
+        attempt_count: number;
+      }>(
+        `SELECT status, lease_token, attempt_count
+         FROM dispatch_outbox
+         WHERE order_id = $1`,
+        [orderId],
+      );
+
+      assert.equal(result.rows[0]?.status, "ENQUEUED");
+      assert.equal(result.rows[0]?.lease_token, null);
+      assert.equal(result.rows[0]?.attempt_count, 1);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  },
+);
+
+test(
+  "concurrent outbox publishers claim separate rows without losing dispatches",
+  async () => {
+    const fixture = await createFixture(1, 26);
+
+    try {
+      await pool.query(
+        `INSERT INTO dispatch_outbox (order_id)
+         SELECT unnest($1::uuid[])`,
+        [fixture.orderIds],
+      );
+
+      const enqueued: string[] = [];
+
+      const fakeQueue = async (
+        _name: string,
+        data: { orderId: string },
+        _options: { jobId: string },
+      ): Promise<void> => {
+        enqueued.push(data.orderId);
+      };
+
+      const results = await Promise.all([
+        publishPendingDispatches(fakeQueue),
+        publishPendingDispatches(fakeQueue),
+        publishPendingDispatches(fakeQueue),
+      ]);
+
+      assert.equal(
+        results.reduce((total, count) => total + count, 0),
+        26,
+      );
+      assert.equal(enqueued.length, 26);
+      assert.equal(new Set(enqueued).size, 26);
+
+      const result = await pool.query<{
+        total: number;
+        enqueued: number;
+        pending: number;
+      }>(
+        `SELECT
+           COUNT(*)::int AS total,
+           COUNT(*) FILTER (
+             WHERE status = 'ENQUEUED'
+           )::int AS enqueued,
+           COUNT(*) FILTER (
+             WHERE status = 'PENDING'
+           )::int AS pending
+         FROM dispatch_outbox
+         WHERE order_id = ANY($1::uuid[])`,
+        [fixture.orderIds],
+      );
+
+      assert.equal(result.rows[0]?.total, 26);
+      assert.equal(result.rows[0]?.enqueued, 26);
+      assert.equal(result.rows[0]?.pending, 0);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  },
+);
+
+test(
+  "stale outbox publisher cannot overwrite a newer publisher's claim",
+  async () => {
+    const fixture = await createFixture(1, 1);
+
+    try {
+      const orderId = fixture.orderIds[0]!;
+
+      await pool.query(
+        `INSERT INTO dispatch_outbox (order_id)
+         VALUES ($1)`,
+        [orderId],
+      );
+
+      let signalFirstClaim!: () => void;
+      let releaseFirstPublisher!: () => void;
+
+      const firstClaimStarted = new Promise<void>((resolve) => {
+        signalFirstClaim = resolve;
+      });
+
+      const firstPublisherGate = new Promise<void>((resolve) => {
+        releaseFirstPublisher = resolve;
+      });
+
+      const firstPublisher = publishPendingDispatches(
+        async () => {
+          signalFirstClaim();
+          await firstPublisherGate;
+        },
+      );
+
+      // Wait until publisher A has claimed the row.
+      await firstClaimStarted;
+
+      // Simulate publisher A's lease expiring.
+      await pool.query(
+        `UPDATE dispatch_outbox
+         SET lease_expires_at = NOW() - INTERVAL '1 second'
+         WHERE order_id = $1`,
+        [orderId],
+      );
+
+      // Publisher B reclaims and publishes the same row.
+      const secondPublished = await publishPendingDispatches(
+        async () => undefined,
+      );
+
+      assert.equal(secondPublished, 1);
+
+      // Publisher A resumes with its stale lease token.
+      releaseFirstPublisher();
+
+      const firstPublished = await firstPublisher;
+
+      assert.equal(
+        firstPublished,
+        0,
+        "Stale publisher must not mark a row owned by another publisher",
+      );
+
+      const result = await pool.query<{
+        status: string;
+        lease_token: string | null;
+        lease_expires_at: Date | null;
+        attempt_count: number;
+      }>(
+        `SELECT status, lease_token, lease_expires_at,
+                attempt_count
+         FROM dispatch_outbox
+         WHERE order_id = $1`,
+        [orderId],
+      );
+
+      assert.equal(result.rows[0]?.status, "ENQUEUED");
+      assert.equal(result.rows[0]?.lease_token, null);
+      assert.equal(result.rows[0]?.lease_expires_at, null);
+      assert.equal(result.rows[0]?.attempt_count, 2);
+    } finally {
+      await cleanupFixture(fixture);
+    }
+  },
+);
+
+test("older rider location versions cannot overwrite newer Redis locations", async () => {
+  await checkRedisConnection();
+
+  const riderId = randomUUID();
+
+  try {
+    const first = await updateRiderLocationIfNewer(
+      riderId,
+      -120.5678,
+      -35.1234,
+      "10",
+    );
+
+    const newer = await updateRiderLocationIfNewer(
+      riderId,
+      -120.5688,
+      -35.1244,
+      "12",
+    );
+
+    const stale = await updateRiderLocationIfNewer(
+      riderId,
+      -120.5698,
+      -35.1254,
+      "11",
+    );
+
+    assert.equal(first, true);
+    assert.equal(newer, true);
+    assert.equal(stale, false);
+
+    const version = await redis.hget(
+      "riders:location_versions",
+      riderId,
+    );
+
+    assert.equal(version, "12");
+
+    const location = await redis.geopos(
+      "riders:locations",
+      riderId,
+    );
+
+    assert.ok(location[0]);
+    assert.ok(location[0]![0]);
+    assert.ok(location[0]![1]);
+
+    assert.ok(
+      Math.abs(Number(location[0]![0]) - -120.5688) < 0.000001,
+    );
+
+    assert.ok(
+      Math.abs(Number(location[0]![1]) - -35.1244) < 0.000001,
+    );
+  } finally {
+    await redis.zrem("riders:locations", riderId);
+    await redis.hdel("riders:location_versions", riderId);
+  }
+});
+
+test("location failure compensation cannot take a rider offline after a newer heartbeat", async () => {
+  const fixture = await createFixture(1, 0);
+
+  try {
+    await pool.query(
+      `UPDATE riders
+       SET online = TRUE,
+           location_version = 10
+       WHERE id = $1`,
+      [fixture.riderId],
+    );
+
+    // An older failed request must not mark the rider offline.
+    const staleResult = await markRiderOfflineIfVersionMatches(
+      fixture.riderId,
+      fixture.riderUserId,
+      "9",
+    );
+
+    assert.equal(staleResult, false);
+
+    const afterStaleFailure = await pool.query<{
+      online: boolean;
+      location_version: string;
+    }>(
+      `SELECT online, location_version
+       FROM riders
+       WHERE id = $1`,
+      [fixture.riderId],
+    );
+
+    assert.equal(afterStaleFailure.rows[0]?.online, true);
+    assert.equal(afterStaleFailure.rows[0]?.location_version, "10");
+
+    // A failure for the current version should mark the rider offline.
+    const currentResult = await markRiderOfflineIfVersionMatches(
+      fixture.riderId,
+      fixture.riderUserId,
+      "10",
+    );
+
+    assert.equal(currentResult, true);
+
+    const afterCurrentFailure = await pool.query<{
+      online: boolean;
+    }>(
+      `SELECT online
+       FROM riders
+       WHERE id = $1`,
+      [fixture.riderId],
+    );
+
+    assert.equal(afterCurrentFailure.rows[0]?.online, false);
+  } finally {
+    await cleanupFixture(fixture);
+  }
+});

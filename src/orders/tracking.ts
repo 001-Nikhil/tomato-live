@@ -191,6 +191,7 @@ const trackingRoutes: FastifyPluginAsync = async (app) => {
           cleanup();
         }
       }, 15000);
+      reply.raw.on("close", cleanup);
 
       try {
         const accessResult = await pool.query<TrackingOrder>(
@@ -262,10 +263,13 @@ const trackingRoutes: FastifyPluginAsync = async (app) => {
             reply.raw.write(`data: ${message}\n\n`);
           }
         });
+        if (closed) return;
 
         if (subscriber.status === "wait") {
           await subscriber.connect();
         }
+
+        if (closed) return;
 
         await subscriber.subscribe(channel);
 
@@ -316,7 +320,6 @@ const trackingRoutes: FastifyPluginAsync = async (app) => {
 
         pendingMessages.length = 0;
 
-        reply.raw.on("close", cleanup);
       } catch (error) {
         cleanup();
 

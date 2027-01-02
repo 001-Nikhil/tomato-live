@@ -1,4 +1,3 @@
-
 import { createHash } from "node:crypto";
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { z } from "zod";
@@ -7,6 +6,10 @@ import { pool } from "../common/database.js";
 import { requireRoles } from "../auth/guards.js";
 import { publishOrderUpdate } from "./tracking.js";
 import { refreshOrderDelayReason } from "../support/service.js";
+import {
+  createRefundRequest,
+  processRefund,
+} from "../payments/refund-service.js";
 
 const orderSchema = z
   .object({
@@ -70,6 +73,7 @@ type LockedOrder = {
   id: string;
   status: string;
   payment_status: string;
+  total: string;
   customer_id: string;
   restaurant_id: string;
   rider_id: string | null;
@@ -119,7 +123,6 @@ const allowedTransitions: Record<string, string[]> = {
   DELIVERED: [],
   CANCELLED: [],
 };
-
 
 const errorResponseSchema = {
   type: "object",
@@ -317,38 +320,37 @@ const updateOrderStatusBodySchema = {
   },
 };
 
-
 const orderRoutes: FastifyPluginAsync = async (app) => {
   app.get(
     "/:id",
     {
-    attachValidation: true,
-    schema: {
-      tags: ["Orders"],
-      summary: "Get order details",
-      description:
-        "Retrieve an order by ID. Access is restricted to its customer, owning restaurant, assigned rider, or an admin.",
-      security: [{ bearerAuth: [] }],
-      params: {
-        type: "object",
-        required: ["id"],
-        properties: {
-          id: { type: "string", format: "uuid" },
-        },
-      },
-      response: {
-        200: {
+      attachValidation: true,
+      schema: {
+        tags: ["Orders"],
+        summary: "Get order details",
+        description:
+          "Retrieve an order by ID. Access is restricted to its customer, owning restaurant, assigned rider, or an admin.",
+        security: [{ bearerAuth: [] }],
+        params: {
           type: "object",
-          required: ["order"],
+          required: ["id"],
           properties: {
-            order: orderDetailSchema,
+            id: { type: "string", format: "uuid" },
           },
         },
-        400: errorResponseSchema,
-        404: errorResponseSchema,
+        response: {
+          200: {
+            type: "object",
+            required: ["order"],
+            properties: {
+              order: orderDetailSchema,
+            },
+          },
+          400: errorResponseSchema,
+          404: errorResponseSchema,
+        },
       },
-    },
-    preHandler: requireRoles("customer", "restaurant", "rider", "admin"),
+      preHandler: requireRoles("customer", "restaurant", "rider", "admin"),
     },
     async (request, reply) => {
       const params = request.params as { id: string };
@@ -453,51 +455,52 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
       });
     },
   );
+
   app.post(
     "/",
     {
-    schema: {
-      tags: ["Orders"],
-      summary: "Create an order",
-      description:
-        "Create a food delivery order. Requires a customer account and an Idempotency-Key header to prevent duplicate orders.",
-      security: [{ bearerAuth: [] }],
-      headers: {
-        type: "object",
-        required: ["idempotency-key"],
-        properties: {
-          "idempotency-key": {
-            type: "string",
-            minLength: 1,
-            maxLength: 255,
-            description:
-              "Unique key for this order creation request. Reusing the same key with the same payload returns the existing order.",
+      schema: {
+        tags: ["Orders"],
+        summary: "Create an order",
+        description:
+          "Create a food delivery order. Requires a customer account and an Idempotency-Key header to prevent duplicate orders.",
+        security: [{ bearerAuth: [] }],
+        headers: {
+          type: "object",
+          required: ["idempotency-key"],
+          properties: {
+            "idempotency-key": {
+              type: "string",
+              minLength: 1,
+              maxLength: 255,
+              description:
+                "Unique key for this order creation request. Reusing the same key with the same payload returns the existing order.",
+            },
           },
+        },
+        body: createOrderBodySchema,
+        response: {
+          200: {
+            type: "object",
+            required: ["order"],
+            properties: {
+              order: orderSummarySchema,
+            },
+          },
+          201: {
+            type: "object",
+            required: ["order"],
+            properties: {
+              order: orderSummarySchema,
+            },
+          },
+          400: errorResponseSchema,
+          404: errorResponseSchema,
+          422: errorResponseSchema,
         },
       },
-      body: createOrderBodySchema,
-      response: {
-        200: {
-          type: "object",
-          required: ["order"],
-          properties: {
-            order: orderSummarySchema,
-          },
-        },
-        201: {
-          type: "object",
-          required: ["order"],
-          properties: {
-            order: orderSummarySchema,
-          },
-        },
-        400: errorResponseSchema,
-        404: errorResponseSchema,
-        422: errorResponseSchema,
-      },
+      preHandler: requireRoles("customer"),
     },
-    preHandler: requireRoles("customer"),
-  },
     async (request, reply) => {
       const idempotencyHeader = request.headers["idempotency-key"];
 
@@ -655,6 +658,7 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
 
         await client.query("COMMIT");
 
+
         return reply.code(201).send({
           order: toOrderResponse(order),
         });
@@ -697,6 +701,7 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
       }
     },
   );
+
 
   app.post(
     "/:id/status",
@@ -772,16 +777,24 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
       const actorRole = request.user.role;
 
       const client = await pool.connect();
+      let refundId: string | null = null;
+      let transactionCommitted = false;
 
       try {
         await client.query("BEGIN");
 
         const currentResult = await client.query<LockedOrder>(
-          `SELECT id, status, payment_status,
-                  customer_id, restaurant_id, rider_id
-           FROM orders
-           WHERE id = $1
-           FOR UPDATE`,
+          `SELECT
+            id,
+            status,
+            payment_status,
+            total::text AS total,
+            customer_id,
+            restaurant_id,
+            rider_id
+          FROM orders
+          WHERE id = $1
+          FOR UPDATE`,
           [orderId],
         );
 
@@ -925,7 +938,7 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
           ],
         );
 
-                // A READY order must be queued for asynchronous rider dispatch.
+        // A READY order must be queued for asynchronous rider dispatch.
         // The outbox record is committed atomically with the status change.
         if (nextStatus === "READY") {
           await client.query(
@@ -983,19 +996,65 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
           );
         }
 
+        // Create a durable refund request atomically with cancellation.
+        // The unique order_id constraint prevents duplicate refund records.
+        if (
+          nextStatus === "CANCELLED" &&
+          current.payment_status === "PAID"
+        ) {
+          const refund = await createRefundRequest(
+            client,
+            orderId,
+            current.total,
+          );
+
+          refundId = refund.id;
+        }
+
         await client.query("COMMIT");
+        transactionCommitted = true;
 
-        await refreshOrderDelayReason(orderId);
+        // Refund processing is post-commit work.
+        // The durable refund record allows recovery if processing fails.
+        if (refundId) {
+          try {
+            await processRefund(refundId);
+          } catch (error) {
+            request.log.error(
+              { err: error, refundId, orderId },
+              "Refund processing failed after order cancellation",
+            );
+          }
+        }
 
-        await publishOrderUpdate(
-            toOrderResponse(updatedOrder),
-        );
+        // Post-commit support refresh must not invalidate the status change.
+        try {
+          await refreshOrderDelayReason(orderId);
+        } catch (error) {
+          request.log.error(
+            { err: error, orderId },
+            "Failed to refresh order delay reason after status change",
+          );
+        }
+
+        // SSE publication is also post-commit work.
+        try {
+          await publishOrderUpdate(toOrderResponse(updatedOrder));
+        } catch (error) {
+          request.log.error(
+            { err: error, orderId },
+            "Failed to publish order update after status change",
+          );
+        }
 
         return reply.code(200).send({
           order: toOrderResponse(updatedOrder),
         });
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        if (!transactionCommitted) {
+          await client.query("ROLLBACK").catch(() => undefined);
+        }
+
         throw error;
       } finally {
         client.release();
@@ -1003,5 +1062,4 @@ const orderRoutes: FastifyPluginAsync = async (app) => {
     },
   );
 };
-
 export default orderRoutes;
